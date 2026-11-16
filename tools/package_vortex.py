@@ -1,0 +1,96 @@
+"""Build a Vortex / manual-install ZIP of PlayerDiving from the build that is deployed (tested) in the game.
+
+Layout (Data/ at the ZIP root, as Vortex expects):
+  Data/PlayerDiving.esm
+  Data/PlayerDiving - Textures.ba2
+  Data/Meshes/PlayerDiving/CausticsAddOn.nif
+  Data/SFSE/Plugins/PlayerDiving.dll
+  Data/SFSE/Plugins/PlayerDiving.ini           the game's INI as tested (--example-ini: the repo example instead)
+  Data/SFSE/Plugins/PlayerDiving.ini.example
+  README_PlayerDiving.txt
+
+Every file must equal the game's copy (the tested build); --allow-untested skips that check.
+Writes <out>/PlayerDiving_<version>_<date>.zip plus .zip.sha256 and .validation.json.
+
+Usage: python tools/package_vortex.py --version 0.1 [--out DIR] [--example-ini] [--allow-untested]
+"""
+import argparse
+import datetime
+import hashlib
+import json
+import subprocess
+import zipfile
+from pathlib import Path
+
+import mod  # tools/mod.py: BUILT (source, game destination), DATA, INI, EXAMPLE, ROOT
+
+DEFAULT_OUT = mod.ROOT.parent / 'Distribution'
+SHA = lambda b: hashlib.sha256(b).hexdigest()
+
+README = """PlayerDiving {version} ({date}, commit {commit})
+
+Dive underwater on ocean planets (Starfield 1.16.244, SFSE plugin).
+Requires: SFSE, Address Library for SFSE Plugins.
+
+- C dives, Space rises; swimming forward while looking down/up also dives/rises.
+- No air underwater unless your helmet is on (vanilla drowning otherwise).
+- Underwater colour/brightness per water type, sun-aimed animated caustics, third-person camera underwater.
+- Enable PlayerDiving.esm in the load order (Vortex does this for you).
+- Settings: Data\\SFSE\\Plugins\\PlayerDiving.ini (all keys documented in PlayerDiving.ini.example).
+- Log: Documents\\My Games\\Starfield\\SFSE\\Logs\\PlayerDiving.log
+
+Work-in-progress snapshot.
+"""
+
+
+def collect(check_deployed, example_ini):
+    files = {}
+    for src, dst in mod.BUILT:
+        data = src.read_bytes()
+        if check_deployed:
+            assert dst.exists() and dst.read_bytes() == data, f'{dst} differs from the build (not the tested one)'
+        files['Data/' + dst.relative_to(mod.DATA).as_posix()] = data
+    ini = mod.EXAMPLE if example_ini or not mod.INI.exists() else mod.INI
+    files['Data/SFSE/Plugins/PlayerDiving.ini'] = ini.read_bytes()
+    return files, ini
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--version', required=True)
+    ap.add_argument('--out', type=Path, default=DEFAULT_OUT)
+    ap.add_argument('--example-ini', action='store_true', help='ship the repo example as PlayerDiving.ini')
+    ap.add_argument('--allow-untested', action='store_true')
+    a = ap.parse_args()
+
+    files, ini = collect(not a.allow_untested, a.example_ini)
+    assert b'\xef\xbb\xbf' not in files['Data/SFSE/Plugins/PlayerDiving.ini'], 'BOM in PlayerDiving.ini'
+    commit = subprocess.run(['git', '-C', str(mod.ROOT), 'rev-parse', '--short', 'HEAD'],
+                            capture_output=True, text=True).stdout.strip() or 'unknown'
+    now = datetime.datetime.now()
+    files['README_PlayerDiving.txt'] = README.format(
+        version=a.version, date=now.strftime('%Y-%m-%d'), commit=commit).replace('\n', '\r\n').encode()
+
+    name = f'PlayerDiving_{a.version}_{now.strftime("%Y-%m-%d_%H%M%S")}'
+    a.out.mkdir(parents=True, exist_ok=True)
+    archive = a.out / (name + '.zip')
+    with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        for path in sorted(files):
+            z.writestr(path, files[path])
+    data = archive.read_bytes()
+    with zipfile.ZipFile(archive) as z:
+        assert z.testzip() is None and sorted(z.namelist()) == sorted(files)
+    (a.out / (name + '.zip.sha256')).write_text(f'{SHA(data)}  {archive.name}\n')
+    report = {
+        'archive': archive.name, 'version': a.version, 'commit': commit, 'sha256': SHA(data), 'bytes': len(data),
+        'files': len(files), 'tested_build_matches_game': not a.allow_untested,
+        'ini_from': str(ini), 'file_hashes': {p: SHA(files[p]) for p in sorted(files)},
+    }
+    (a.out / (name + '.validation.json')).write_text(json.dumps(report, indent=2) + '\n')
+    print(archive)
+    for path in sorted(files):
+        print(f'  {len(files[path]):>9}  {path}')
+
+
+if __name__ == '__main__':
+    main()
