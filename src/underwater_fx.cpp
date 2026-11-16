@@ -1078,35 +1078,63 @@ float hourDaylight(float* hourOut)
     return smooth(5.0f, 7.0f, h) * (1.0f - smooth(18.0f, 20.0f, h));
 }
 
-// Research: the current weather's form ID and its object bytes, once per session (find the wind in DATA).
-void dumpWeatherOnce()
+// Weather wind (research/FINDINGS.md "Weather and wind"): Sky +0x118 current / +0x120 outgoing weather settings
+// (WTHS), +0xF00 transition 0..1; WTHS +0x280 = pWindForce (FORC, BGSForceData): +0x40 horizontal angle (degrees),
+// +0x48 speed (vanilla 0 none, 0.25 light, 0.5 medium, 0.7 heavy, 0.8 very heavy).
+struct WindSample
 {
-    static bool done = false;
-    if (done) return;
+    bool ok = false;
+    float speed = 0.0f;
+    float angle = 90.0f;
+    std::uint32_t forceId = 0;
+};
+
+WindSample windOf(void* weather)
+{
+    WindSample w;
+    void* force = weather ? readPtr(weather, 0x280) : nullptr;
+    if (!force) return w;
+    float v[3]{};
+    if (!copyFloats(v, reinterpret_cast<const float*>(static_cast<const std::uint8_t*>(force) + 0x40), 3)) return w;
+    if (!(v[2] >= 0.0f && v[2] <= 5.0f && v[0] >= -720.0f && v[0] <= 720.0f)) return w;
+    w.ok = true;
+    w.angle = v[0];
+    w.speed = v[2];
+    w.forceId = static_cast<RE::TESForm*>(force)->GetFormID();
+    return w;
+}
+
+// 0..1 wind strength and its direction (world xy), blended across a weather transition; false if unknown.
+bool currentWind(float& strength, float dir[2])
+{
     void* sky = currentSky();
-    if (!sky) return;
-    done = true;
-    auto* weather = static_cast<RE::TESForm*>(readPtr(sky, 0x118));
-    auto* outgoing = static_cast<RE::TESForm*>(readPtr(sky, 0x120));
-    char line[256];
-    std::snprintf(line, sizeof(line), "[fx] weather %p form %08X, outgoing %p form %08X",
-                  static_cast<void*>(weather), weather ? weather->GetFormID() : 0u, static_cast<void*>(outgoing),
-                  outgoing ? outgoing->GetFormID() : 0u);
-    g_logger->info(line);
-    if (!weather) return;
-    const auto* bytes = reinterpret_cast<const std::uint8_t*>(weather);
-    for (std::size_t off = 0; off < 0x1000; off += 32) {
-        std::uint8_t row[32]{};
-        if (!readable(bytes + off, 32)) break;
-        std::memcpy(row, bytes + off, 32);
-        std::string hex = "[fx] wthr+" + std::to_string(off) + ":";
-        char b[4];
-        for (std::uint8_t v : row) {
-            std::snprintf(b, sizeof(b), " %02x", v);
-            hex += b;
-        }
-        g_logger->info(hex);
+    if (!sky) return false;
+    void* current = readPtr(sky, 0x118);
+    void* outgoing = readPtr(sky, 0x120);
+    float transition = 1.0f;
+    copyFloats(&transition, reinterpret_cast<const float*>(static_cast<const std::uint8_t*>(sky) + 0xF00), 1);
+    if (!(transition >= 0.0f && transition <= 1.0f)) transition = 1.0f;
+    const WindSample a = windOf(current);
+    if (!a.ok) return false;
+    const WindSample b = outgoing ? windOf(outgoing) : WindSample{};
+    float speed = a.speed, angle = a.angle;
+    if (b.ok) {
+        speed = b.speed + (a.speed - b.speed) * transition;
+        angle = b.angle + (a.angle - b.angle) * transition;
     }
+    strength = (std::min)(1.0f, speed / 0.8f);
+    const float rad = angle * 3.14159265f / 180.0f;
+    dir[0] = std::sin(rad);   // compass-style: 0 = +y (north), 90 = +x (east)
+    dir[1] = std::cos(rad);
+    static std::uint32_t loggedForce = 0xFFFFFFFF;
+    if (a.forceId != loggedForce && g_config.diagnostics) {
+        loggedForce = a.forceId;
+        char line[200];
+        std::snprintf(line, sizeof(line), "[fx] wind: weather %08X force %08X speed %.2f angle %.0f (transition %.2f) -> %.2f",
+                      static_cast<RE::TESForm*>(current)->GetFormID(), a.forceId, a.speed, a.angle, transition, strength);
+        g_logger->info(line);
+    }
+    return true;
 }
 
 // Water shader state for the render thread (render_fx.h).
@@ -1140,11 +1168,14 @@ void publishWaterView(float depth)
         v.inscatter[c] = wp.hazeColour[c] * std::exp(-wp.kd[c] * v.cameraDepth) * g_fx.inscatterGain * light;
     }
     v.surfaceGain = g_fx.surfaceGain;
-    // Weather wind: not located yet (CommonLib's Sky::windSpeed +0xEC4 reads a constant 0 in 1.16.244). The current
-    // weather is Sky +0x118 (Papyrus Weather.GetCurrentWeather native 0x141F31BC0); dump it once for the research.
     float skyWind[8]{};
     if (v.strength > 0.0f) {
-        dumpWeatherOnce();
+        float strength = 0.0f, dir[2]{ 1.0f, 0.0f };
+        if (currentWind(strength, dir)) {
+            v.wind = strength;
+            v.windDir[0] = dir[0];
+            v.windDir[1] = dir[1];
+        }
     }
     RenderFx::publish(v);
 

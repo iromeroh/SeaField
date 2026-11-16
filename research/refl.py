@@ -74,6 +74,10 @@ class Refl:
             n = struct.unpack_from('<H', self.data, pos)[0]
             out.append((path, tname, self.data[pos + 2:pos + 2 + n].rstrip(b'\0').decode(errors='replace'), pos))
             return pos + 2 + n
+        if tname == 'Ref':   # u32 id type tag (0xFFFFFF0D), u32 form ID (seen in WTHS RDIF)
+            tag, form = struct.unpack_from('<II', self.data, pos)
+            out.append((path, tname, f'{form:08X}', pos))
+            return pos + 8
         if tname in self.classes:
             return self._struct(tname, pos, path, out)
         raise NotImplementedError(f'{path}: type {tname} at {pos}')
