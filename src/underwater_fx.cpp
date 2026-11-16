@@ -880,6 +880,8 @@ bool readSun(float d[3])
 constexpr std::size_t kWorldPos = 0xB0;
 std::atomic<float> g_waterZ{ 0.0f };
 
+float hourDaylight(float* hourOut);
+
 void placeCaustics(void* root, float seconds, bool active)
 {
     void* parent = readPtr(root, 0x38);
@@ -891,7 +893,7 @@ void placeCaustics(void* root, float seconds, bool active)
 
     float d[3] = { 0.0f, 0.0f, -1.0f };
     float sun[3];
-    const bool sunUp = readSun(sun) && sun[2] < -0.05f;
+    const bool sunUp = readSun(sun) && sun[2] < -0.05f && hourDaylight(nullptr) > 0.05f;   // not by moonlight
     if (sunUp) {
         d[0] = sun[0]; d[1] = sun[1]; d[2] = sun[2];
     }
@@ -1038,25 +1040,23 @@ bool resolveImod()
     return g_fx.imad != nullptr;
 }
 
-// 0..1 from the in-game hour (Sky +0x680 may be the moon's light at night, so the sun direction alone is not enough).
+// 0..1 from the planet's local hour (Sky +0x680 may be the moon's light at night, so the sun direction alone is not
+// enough). Papyrus Game.GetLocalTime() native, 0x14200FDD0 = Address Library 117451: a plain read, no arguments,
+// returns the local time on a 24-hour scale for the current planet (12 when there is none).
 float hourDaylight(float* hourOut)
 {
-    static RE::TESForm* gameHour = nullptr;
-    static bool looked = false;
-    if (!looked) {
-        looked = true;
-        gameHour = RE::TESForm::LookupByID(0x38);   // GameHour (editor-ID lookup fails for globals)
-        float raw[4]{};
-        if (gameHour) copyFloats(raw, reinterpret_cast<const float*>(reinterpret_cast<const std::uint8_t*>(gameHour) + 0x38), 4);
-        char line[160];
-        std::snprintf(line, sizeof(line), "[fx] GameHour form %p, floats at +0x38: %.3f %.3f %.3f %.3f",
-                      static_cast<void*>(gameHour), raw[0], raw[1], raw[2], raw[3]);
-        g_logger->info(line);
+    using GetLocalTime = float (*)();
+    static GetLocalTime fn = nullptr;
+    static bool resolved = false;
+    if (!resolved) {
+        resolved = true;
+        try {
+            fn = reinterpret_cast<GetLocalTime>(REL::Relocation<std::uintptr_t>{ REL::ID(117451) }.address());
+        } catch (...) {
+            fn = nullptr;
+        }
     }
-    float h = -1.0f;
-    if (gameHour) {
-        copyFloats(&h, reinterpret_cast<const float*>(reinterpret_cast<const std::uint8_t*>(gameHour) + 0x40), 1);
-    }
+    const float h = fn ? fn() : -1.0f;
     if (hourOut) *hourOut = h;
     if (!(h >= 0.0f && h <= 24.0f)) return 1.0f;   // unknown: trust the sun direction
     const auto smooth = [](float e0, float e1, float x) {

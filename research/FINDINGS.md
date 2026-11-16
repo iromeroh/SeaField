@@ -210,3 +210,12 @@ Starfield 1.16.244, 2560x1600, no upscaler (TAA), DLSS Streamline loaded (comman
   command-list start, outside passes.
 - Water shader injection point chosen: TemporalAA_idTech7 execute, before the original (scene final in linear HDR,
   depth valid, TAA smooths us). With an upscaler the equivalent is DLSS/FSR2/XeSS ProduceInputs (not yet probed).
+
+## Camera and planet time for the water shader (2026-11-16)
+
+- World NiCamera: found by searching PlayerCamera::cameraRoot's children for vtable ID 498033 (Address Library
+  887308, CommonLib's commented Main::WorldRoot, is a static registration object, not the scene graph). NiCamera
+  +0xB0 world position, +0x180 worldToCam rows (screen x = row0.p / row3.p, y = row1.p / row3.p), +0x1C0 frustum:
+  in game l -0.9 r 0.9 t 0.5625 b -0.5625 near 0.05 far 6000. Depth is reverse-Z: viewZ = near / depth. CONFIRMED.
+- Planet local hour: Papyrus Game.GetLocalTime() native = 0x14200FDD0, Address Library 117451, `float ()`,
+  no VM arguments (reads a calendar/planet value, 12 without a planet). Form 0x38 is not GameHour in Starfield.
