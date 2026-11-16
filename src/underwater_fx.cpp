@@ -1078,6 +1078,37 @@ float hourDaylight(float* hourOut)
     return smooth(5.0f, 7.0f, h) * (1.0f - smooth(18.0f, 20.0f, h));
 }
 
+// Research: the current weather's form ID and its object bytes, once per session (find the wind in DATA).
+void dumpWeatherOnce()
+{
+    static bool done = false;
+    if (done) return;
+    void* sky = currentSky();
+    if (!sky) return;
+    done = true;
+    auto* weather = static_cast<RE::TESForm*>(readPtr(sky, 0x118));
+    auto* outgoing = static_cast<RE::TESForm*>(readPtr(sky, 0x120));
+    char line[256];
+    std::snprintf(line, sizeof(line), "[fx] weather %p form %08X, outgoing %p form %08X",
+                  static_cast<void*>(weather), weather ? weather->GetFormID() : 0u, static_cast<void*>(outgoing),
+                  outgoing ? outgoing->GetFormID() : 0u);
+    g_logger->info(line);
+    if (!weather) return;
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(weather);
+    for (std::size_t off = 0; off < 0x1000; off += 32) {
+        std::uint8_t row[32]{};
+        if (!readable(bytes + off, 32)) break;
+        std::memcpy(row, bytes + off, 32);
+        std::string hex = "[fx] wthr+" + std::to_string(off) + ":";
+        char b[4];
+        for (std::uint8_t v : row) {
+            std::snprintf(b, sizeof(b), " %02x", v);
+            hex += b;
+        }
+        g_logger->info(hex);
+    }
+}
+
 // Water shader state for the render thread (render_fx.h).
 void publishWaterView(float depth)
 {
@@ -1109,16 +1140,11 @@ void publishWaterView(float depth)
         v.inscatter[c] = wp.hazeColour[c] * std::exp(-wp.kd[c] * v.cameraDepth) * g_fx.inscatterGain * light;
     }
     v.surfaceGain = g_fx.surfaceGain;
-    // Weather wind: CommonLib Sky::windSpeed at +0xEC4 (unverified in 1.16.244; the neighbours are logged below)
+    // Weather wind: not located yet (CommonLib's Sky::windSpeed +0xEC4 reads a constant 0 in 1.16.244). The current
+    // weather is Sky +0x118 (Papyrus Weather.GetCurrentWeather native 0x141F31BC0); dump it once for the research.
     float skyWind[8]{};
     if (v.strength > 0.0f) {
-        if (void* sky = currentSky()) {
-            copyFloats(skyWind, reinterpret_cast<const float*>(static_cast<const std::uint8_t*>(sky) + 0xEB8), 8);
-            const float w = skyWind[3];   // +0xEC4
-            if (w >= 0.0f && w <= 1.5f) {
-                v.wind = (std::min)(1.0f, w);
-            }
-        }
+        dumpWeatherOnce();
     }
     RenderFx::publish(v);
 

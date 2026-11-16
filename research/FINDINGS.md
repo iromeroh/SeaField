@@ -220,3 +220,11 @@ Starfield 1.16.244, 2560x1600, no upscaler (TAA), DLSS Streamline loaded (comman
 - Planet local hour: Papyrus Game.GetLocalTime() native = 0x14200FDD0, Address Library 117451, `float ()`,
   no VM arguments (reads a calendar/planet value, 12 without a planet). It dereferences a global without a null
   check: calling it at the main menu crashed the game on start. Call it in a loaded game only, under SEH. Form 0x38 is not GameHour in Starfield.
+
+## Weather and wind (2026-11-16)
+
+- Sky (ID 938081) +0x118 = current TESWeather* (Papyrus Weather.GetCurrentWeather native 0x141F31BC0), +0x120 =
+  outgoing weather, +0xF00 = transition fraction (float).
+- CommonLib's Sky::windSpeed (+0xEC4) reads a constant 0.000 in 1.16.244: not the wind.
+- Starfield.esm holds only 3 WTHR records (DefaultWeather, SpaceWeather, NewAtlantisWeather50); planet weathers come
+  from elsewhere. Next: the dumped live weather (form ID + object bytes) vs its record DATA to find wind speed/direction.
