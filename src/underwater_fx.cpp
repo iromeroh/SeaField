@@ -1043,9 +1043,21 @@ bool resolveImod()
 // 0..1 from the planet's local hour (Sky +0x680 may be the moon's light at night, so the sun direction alone is not
 // enough). Papyrus Game.GetLocalTime() native, 0x14200FDD0 = Address Library 117451: a plain read, no arguments,
 // returns the local time on a 24-hour scale for the current planet (12 when there is none).
+using GetLocalTime = float (*)();
+
+// The native dereferences the calendar without a null check (null before a game is loaded): guarded.
+float callLocalTime(GetLocalTime fn)
+{
+    if (!fn) return -1.0f;
+    __try {
+        return fn();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1.0f;
+    }
+}
+
 float hourDaylight(float* hourOut)
 {
-    using GetLocalTime = float (*)();
     static GetLocalTime fn = nullptr;
     static bool resolved = false;
     if (!resolved) {
@@ -1056,7 +1068,7 @@ float hourDaylight(float* hourOut)
             fn = nullptr;
         }
     }
-    const float h = fn ? fn() : -1.0f;
+    const float h = callLocalTime(fn);
     if (hourOut) *hourOut = h;
     if (!(h >= 0.0f && h <= 24.0f)) return 1.0f;   // unknown: trust the sun direction
     const auto smooth = [](float e0, float e1, float x) {
@@ -1076,8 +1088,8 @@ void publishWaterView(float depth)
 
     float L[3];
     float hour = -1.0f;
-    const float byHour = hourDaylight(&hour);
-    const bool haveSun = readSun(L) && L[2] < 0.0f;   // light travelling down
+    const float byHour = v.strength > 0.0f ? hourDaylight(&hour) : 0.0f;   // only underwater (in a loaded game)
+    const bool haveSun = v.strength > 0.0f && readSun(L) && L[2] < 0.0f;   // light travelling down
     const float elevation = haveSun ? -L[2] : 0.0f;
     v.daylight = byHour * (std::min)(1.0f, (std::max)(0.0f, (elevation - 0.02f) / 0.2f));
     if (haveSun) {
