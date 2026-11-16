@@ -36,7 +36,6 @@ constexpr float kFadeSentinel[3] = { 0.4567891f, 0.5678912f, 0.6789123f };
 constexpr std::size_t kScanBytes = 0x800;
 constexpr float kFogSentinel = 0.7654321f;    // Fog.FogScaleValue (tools/build_plugin.py FOG_SENTINEL)
 constexpr float kRaysSentinel = 0.8765432f;   // VolumetricLighting.VolumetricLightingDirectionalLightScale
-// Live test levels (1 = vanilla): F10 cycles distance fog, F11 cycles sun volumetrics (god rays).
 
 using Trigger = void* (*)(void* imad, float strength, void* target, void* unk, const void* point, float a6,
                           std::uint32_t a7);
@@ -77,7 +76,7 @@ struct FxState
     std::size_t fadeOffset{ kSchemaFade };
     std::size_t fogOffset{ 0 };    // FloatValue.Value, found by sentinel
     std::size_t raysOffset{ 0 };
-    float inscatterGain{ 1.0f };   // F10 / F11: water colour brightness of the shader, live
+    float inscatterGain{ 1.0f };   // Numpad - / +: water colour brightness of the shader, live
     bool resolved{ false };
     void* instance{ nullptr };     // we hold one reference
     float presence{ 0.0f };        // 0..1 fade in/out across the surface

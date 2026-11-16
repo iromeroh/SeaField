@@ -50,8 +50,8 @@ struct Config
     std::vector<WaterProfile> profiles;   // INI overrides
     // Research: log the water form's DNAM block and toggle in-memory scalings with two keys while underwater.
     bool waterProbe{ true };
-    int experimentKeyA{ 0x79 };   // F10
-    int experimentKeyB{ 0x7A };   // F11
+    int experimentKeyA{ 0x6D };   // Numpad -: shader water colour brightness x0.5 (F10/F11 belong to Star Radio)
+    int experimentKeyB{ 0x6B };   // Numpad +: x2
     int sunProbeKey{ 0x23 };      // End: log Sky unit vectors (find the sun direction)
     bool causticsEnabled{ true }; // caustic light at the surface along the sun ray while swimming
     float causticsHeight{ 5.0f };  // metres above the actor

@@ -58,8 +58,8 @@ float parseFloat(const std::string& value, float fallback, float lo, float hi)
 // A single character ("C"), or a virtual-key code ("0x20", "32").
 int parseKey(const std::string& value, int fallback)
 {
-    if (value.size() == 1) {
-        return std::toupper(static_cast<unsigned char>(value[0]));
+    if (value.size() == 1 && !std::isdigit(static_cast<unsigned char>(value[0]))) {
+        return std::toupper(static_cast<unsigned char>(value[0]));   // a letter; digits are codes ("0" = off)
     }
     try {
         return static_cast<int>(std::stoul(value, nullptr, 0));
@@ -107,13 +107,13 @@ void applyUnderwaterKey(const std::string& key, const std::string& value)
     else if (key == "brightness_floor") c.brightnessFloor = parseFloat(value, c.brightnessFloor, 0.0f, 1.0f);
     else if (key == "fade_per_second") c.fadePerSecond = parseFloat(value, c.fadePerSecond, 0.05f, 20.0f);
     else if (key == "water_probe") c.waterProbe = parseBool(value);
-    else if (key == "experiment_key_a") c.experimentKeyA = parseKey(value, c.experimentKeyA);
+    else if (key == "experiment_key_a" || key == "brightness_down_key") c.experimentKeyA = parseKey(value, c.experimentKeyA);
     else if (key == "caustics_height") c.causticsHeight = parseFloat(value, c.causticsHeight, 0.5f, 50.0f);
     else if (key == "caustics_spin") c.causticsSpin = parseFloat(value, c.causticsSpin, -5.0f, 5.0f);
     else if (key == "caustics_drift") c.causticsDrift = parseFloat(value, c.causticsDrift, 0.0f, 10.0f);
     else if (key == "caustics") c.causticsEnabled = parseBool(value);
     else if (key == "sun_probe_key") c.sunProbeKey = parseKey(value, c.sunProbeKey);
-    else if (key == "experiment_key_b") c.experimentKeyB = parseKey(value, c.experimentKeyB);
+    else if (key == "experiment_key_b" || key == "brightness_up_key") c.experimentKeyB = parseKey(value, c.experimentKeyB);
     else if (key == "experiment_a" || key == "experiment_b") {
         // "index*scale, index*scale, ..."
         auto& list = c.experiments[key == "experiment_a" ? 0 : 1];

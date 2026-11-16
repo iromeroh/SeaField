@@ -5,75 +5,97 @@
 loglevel = info
 
 [Dive]
-; false = only log the swim controller (vanilla swimming untouched)
+; true / false: diving (false = vanilla swimming, the mod only logs)
 enabled = true
-; once-per-second log line while the player swims
+; true / false: a status line in PlayerDiving.log every second while you swim
 diagnostics = true
-; hold to swim down / up: a letter, or a virtual-key code (0x20 = Space)
+; hold to swim down / up: a letter, or a virtual-key code (0x20 = Space). Both stand down while a free camera is on
 dive_key = C
 rise_key = 0x20
-; swimming forward while looking down/up also dives/rises
+; true / false: swimming forward while looking down / up also dives / rises
 pitch_steering = true
+; degrees: how far you must look down / up before forward swimming starts diving / rising
 pitch_deadzone_degrees = 15
-; which camera axis is "forward" for look-to-dive (0 or 1; set from the [cam] log lines)
+; technical: which camera axis counts as "forward" for look-to-dive (0 or 1). Leave as is
 pitch_axis = 0
-; metres per second
+; metres per second: diving and rising speeds
 dive_speed = 2.0
 rise_speed = 2.5
 ; drift up with no input underwater (0 = neutral buoyancy, hover in place)
 idle_rise_speed = 0.15
-; m/s^2 towards the wanted vertical speed (lower = floatier)
+; how quickly you reach those speeds (metres per second squared; lower = floatier)
 acceleration = 4.0
-; metres below the vanilla float line (1.2 m) before control returns to vanilla surface swimming
+; metres: how close to the surface you must rise before normal surface swimming takes over again
 take_over_margin = 0.25
 
 [Underwater]
-; Physically based underwater optics (first-person camera underwater; needs PlayerDiving.esm).
-; Per colour channel the light surviving at the camera depth d is T = exp(-Kd * d) (Beer-Lambert);
-; the screen takes T's hue, and the eye adapts to most of the brightness loss.
-enabled = true
-diagnostics = true
-; camera metres below the surface before the optics start
-start_depth = 0.05
-; 0 = the full brightness loss shows, 1 = only the colour shift (eye fully adapted)
-adaptation = 0.75
-; colour tint blend at total light loss
-tint_amount = 0.5
-; never darker than this (abyssal dives stay playable)
-brightness_floor = 0.04
-; fade in/out speed when the camera crosses the surface
-fade_per_second = 20.0
-; per water form (repeatable), Kd in 1/m for red/green/blue, then optional haze 0-1 and haze colour rgb:
-; water = <form id hex>, <Kd r>, <Kd g>, <Kd b>, <haze>, <r>, <g>, <b>
-; built in (Starfield.esm):
-;   OceanClear 560CF  0.33 0.060 0.022  haze 0.05   (Jerlov I: blue, clear for tens of metres)
-;   OceanDark  560D0  0.40 0.120 0.110  haze 0.15   (Jerlov III)
-;   ClearLake  1C0CC  0.42 0.130 0.170  haze 0.12   (coastal 1)
-;   OceanAlgae 560D1  0.55 0.280 0.550  haze 0.30   (phytoplankton: green)
-;   Algae     104792  0.70 0.400 0.900  haze 0.45   (bloom)
-;   Silt      190D1F  1.10 1.000 1.300  haze 0.65   (sediment: olive, opaque in a few metres)
-;   MudBrown  1806D3  1.40 1.700 2.600  haze 0.80   (sediment + dissolved organics: red-brown)
-;   Sulfuric    17E9  0.60 0.550 1.600  haze 0.40   (yellow)
-;   Nitrogen  396C63 / Methane 396C64 (alien cryogenic liquids), Clear 18, ClearSterile 62BE5, Puddle 64B08
-; water = 1806D3, 1.4, 1.7, 2.6, 0.8, 0.30, 0.19, 0.09
+; How things look while your camera is underwater (needs PlayerDiving.esm). Two layers work together:
+;   - a whole-screen tint and dimming that grows with how deep you are (this section);
+;   - a per-pixel fade with viewing distance, drawn into the 3D scene ([Shader] below).
+; Each water type has its own colour behaviour (see "water =" further down).
 
-; --- caustics: while you swim, a caustic light sits on the surface above you along the sun ray (off at night),
-; spinning and drifting like waves; deeper = farther from it = dimmer, gone past ~20 m ---
+; true / false: the whole underwater look
+enabled = true
+; true / false: a status line in PlayerDiving.log every 2 s while underwater (handy when tuning)
+diagnostics = true
+; metres: how far below the surface the camera must be before the underwater look switches on
+start_depth = 0.05
+; how fast the look switches on/off when the camera crosses the surface (per second; 20 = instantly)
+fade_per_second = 20.0
+
+; --- whole-screen tint (depth) ---
+; 0..1: how much of the darkening with depth you see. 1 = your eyes fully adapt (only the colour shifts),
+; 0 = the full physical darkening (very dark a few metres down)
+adaptation = 0.75
+; 0..1: how strongly the screen takes on the water colour when deep. Lower = more natural colours
+tint_amount = 0.5
+; 0..1: the screen never gets darker than this, so deep dives stay playable
+brightness_floor = 0.04
+
+; --- water types ---
+; How fast each water type swallows red, green and blue light (per metre: higher = murkier, that colour fades
+; sooner), how hazy it is (0..1) and the haze colour (red, green, blue 0..1). One line per water type you want to
+; change; the others keep the built-in values below.
+;   water = <water form id>, <red>, <green>, <blue>, <haze>, <haze red>, <haze green>, <haze blue>
+; Built-in values (Starfield.esm water forms):
+;   OceanClear 560CF  0.33 0.060 0.022  haze 0.05   clear blue ocean, see far
+;   OceanDark  560D0  0.40 0.120 0.110  haze 0.15   darker ocean
+;   ClearLake  1C0CC  0.42 0.130 0.170  haze 0.12   lake
+;   OceanAlgae 560D1  0.55 0.280 0.550  haze 0.30   green, plankton
+;   Algae     104792  0.70 0.400 0.900  haze 0.45   algae bloom
+;   Silt      190D1F  1.10 1.000 1.300  haze 0.65   olive, opaque after a few metres
+;   MudBrown  1806D3  1.40 1.700 2.600  haze 0.80   brown mud
+;   Sulfuric    17E9  0.60 0.550 1.600  haze 0.40   yellow
+; Example, a clearer OceanDark:
+; water = 560D0, 0.30, 0.08, 0.07, 0.10, 0.02, 0.10, 0.20
+
+; --- caustics: rippling sunlight on you and the nearby seabed while you swim (off at night) ---
+; true / false
 caustics = true
-; metres above you, spin around the light axis (radians/s), radius of the slow drift circle (metres)
+; metres above you where the light sits (higher = softer, wider, dimmer)
 caustics_height = 5.0
+; how fast the pattern turns (radians per second; 0 = still)
 caustics_spin = 0.08
+; metres: how far the pattern wanders back and forth (0 = fixed over you)
 caustics_drift = 0.6
 
+; --- live tuning keys (underwater only) ---
+; halve / double the [Shader] water colour brightness for this session; the value is written to the log, copy it
+; into inscatter_scale to keep it. A letter or a virtual-key code (0x6D = Numpad -, 0x6B = Numpad +, 0 = off).
+brightness_down_key = 0x6D
+brightness_up_key = 0x6B
+
 [Shader]
-; Underwater view-distance absorption, drawn into the frame before anti-aliasing (D3D12). Each pixel keeps
-; exp(-Kd * distance) of its light per colour channel (Kd from the water profile above); the lost light becomes the
-; water colour (the profile's haze colour, lit by the sunlight that reaches your depth).
+; Distance fade drawn into the 3D scene: the farther a pixel is from your eyes underwater, the more its colours
+; fade into the water colour (red first, then green, blue last in clear water). Uses the water type's numbers above.
+; true / false
 enabled = true
-; brightness of that water colour; F10 halves / F11 doubles it live underwater (logged)
+; how bright the water colour is that distant things fade into. Higher = lighter, foggier distance;
+; lower = distance fades to dark. Numpad - / + underwater try values live (the log tells you what to put here)
 inscatter_scale = 4.0
-; view-distance absorption = Kd * distance_scale (1 = the water profile as is; lower = see farther)
+; how quickly distance fades things out: 1 = the water type's real rate, 0.5 = see twice as far, 0.25 = four times
 distance_scale = 0.5
-; metres: distance cap (open water, sky) and the camera near plane used to read the depth buffer
+; metres: the farthest distance considered (open water and the sky beyond count as this far)
 max_distance = 400
+; technical: the camera's near plane in metres, used to read distances from the depth buffer. Leave as is
 near_plane = 0.1
