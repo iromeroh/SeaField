@@ -1,0 +1,29 @@
+141e99b20: vmovups xmm0, xmmword ptr [rcx + 0x170]
+141e99b28: vmovups xmmword ptr [rdx], xmm0
+141e99b2c: ret 
+141e99b2d: int3 
+141e99b2e: int3 
+141e99b2f: int3 
+141e99b30: vmovsd xmm0, qword ptr [rcx + 0x190]
+141e99b38: vmovsd qword ptr [rdx], xmm0
+141e99b3c: mov eax, dword ptr [rcx + 0x198]
+141e99b42: mov dword ptr [rdx + 8], eax
+141e99b45: ret 
+141e99b46: int3 
+141e99b47: int3 
+141e99b48: int3 
+141e99b49: int3 
+141e99b4a: int3 
+141e99b4b: int3 
+141e99b4c: int3 
+141e99b4d: int3 
+141e99b4e: int3 
+141e99b4f: int3 
+141e99b50: mov rax, rsp
+141e99b53: mov qword ptr [rax + 0x10], rdx
+141e99b57: push rbp
+141e99b58: push rbx
+141e99b59: push rsi
+141e99b5a: push rdi
+141e99b5b: push r12
+141e99b5d: push r13

@@ -1,0 +1,148 @@
+
+##### 0x145F88D10 @ 0x145f88d10
+1 refs
+--- ref disp @ 0x1423d210b (rva 0x23d210b)
+   1423d20cf: push rdi
+   1423d20d0: iretd 
+   1423d20d1: vshufps xmm1, xmm1, xmm1, 0
+   1423d20d6: vmulps xmm1, xmm1, xmm2
+   1423d20da: vaddps xmm0, xmm1, xmmword ptr [rdi]
+   1423d20de: vmovups xmmword ptr [rdi], xmm0
+   1423d20e2: jmp 0x1423d2181
+   1423d20e7: vmovups xmm0, xmmword ptr [rsp + 0x20]
+   1423d20ed: vandps xmm2, xmm0, xmmword ptr [rip + 0x178f3ab]   ; [0x143b614a0] f=0 q=0000000000000000
+   1423d20f5: vshufps xmm1, xmm2, xmm2, 0x4e
+   1423d20fa: vorps xmm3, xmm1, xmm2
+   1423d20fe: vshufps xmm0, xmm3, xmm3, 0xb1
+   1423d2103: vorps xmm1, xmm0, xmm3
+>> 1423d2107: vaddss xmm1, xmm1, dword ptr [rip + 0x3bb6c01]
+   1423d210f: vcomiss xmm1, dword ptr [rbx + 0x340]
+   1423d2117: jbe 0x1423d2166
+   1423d2119: cmp byte ptr [rip + 0x3bb6c10], 0
+   1423d2120: je 0x1423d2151
+   1423d2122: vmovups xmm2, xmmword ptr [rdi]
+   1423d2126: vmovss xmm0, dword ptr [rip + 0x3bb6c22]
+   1423d212e: vxorps xmm3, xmm0, xmm7
+
+##### 0x145F88D30 @ 0x145f88d30
+1 refs
+--- ref disp @ 0x1423d211b (rva 0x23d211b)
+   1423d20df: clc 
+   1423d20e0: adc dword ptr [rdi], eax
+   1423d20e2: jmp 0x1423d2181
+   1423d20e7: vmovups xmm0, xmmword ptr [rsp + 0x20]
+   1423d20ed: vandps xmm2, xmm0, xmmword ptr [rip + 0x178f3ab]   ; [0x143b614a0] f=0 q=0000000000000000
+   1423d20f5: vshufps xmm1, xmm2, xmm2, 0x4e
+   1423d20fa: vorps xmm3, xmm1, xmm2
+   1423d20fe: vshufps xmm0, xmm3, xmm3, 0xb1
+   1423d2103: vorps xmm1, xmm0, xmm3
+   1423d2107: vaddss xmm1, xmm1, dword ptr [rip + 0x3bb6c01]
+   1423d210f: vcomiss xmm1, dword ptr [rbx + 0x340]
+   1423d2117: jbe 0x1423d2166
+>> 1423d2119: cmp byte ptr [rip + 0x3bb6c10], 0
+   1423d2120: je 0x1423d2151
+   1423d2122: vmovups xmm2, xmmword ptr [rdi]
+   1423d2126: vmovss xmm0, dword ptr [rip + 0x3bb6c22]
+   1423d212e: vxorps xmm3, xmm0, xmm7
+   1423d2132: vshufps xmm1, xmm2, xmm2, 0xaa
+   1423d2137: vcomiss xmm1, xmm3
+   1423d213b: jbe 0x1423d2166
+   1423d213d: vmovaps xmm0, xmm3
+
+##### 0x145F88D50 @ 0x145f88d50
+1 refs
+--- ref disp @ 0x1423d212a (rva 0x23d212a)
+   1423d20ee: clc 
+   1423d20ef: push rsp
+   1423d20f0: adc eax, 0x178f3ab
+   1423d20f5: vshufps xmm1, xmm2, xmm2, 0x4e
+   1423d20fa: vorps xmm3, xmm1, xmm2
+   1423d20fe: vshufps xmm0, xmm3, xmm3, 0xb1
+   1423d2103: vorps xmm1, xmm0, xmm3
+   1423d2107: vaddss xmm1, xmm1, dword ptr [rip + 0x3bb6c01]
+   1423d210f: vcomiss xmm1, dword ptr [rbx + 0x340]
+   1423d2117: jbe 0x1423d2166
+   1423d2119: cmp byte ptr [rip + 0x3bb6c10], 0
+   1423d2120: je 0x1423d2151
+   1423d2122: vmovups xmm2, xmmword ptr [rdi]
+>> 1423d2126: vmovss xmm0, dword ptr [rip + 0x3bb6c22]
+   1423d212e: vxorps xmm3, xmm0, xmm7
+   1423d2132: vshufps xmm1, xmm2, xmm2, 0xaa
+   1423d2137: vcomiss xmm1, xmm3
+   1423d213b: jbe 0x1423d2166
+   1423d213d: vmovaps xmm0, xmm3
+   1423d2141: vshufps xmm0, xmm3, xmm3, 0
+   1423d2146: vunpckhps xmm0, xmm2, xmm0
+   1423d214a: vshufps xmm1, xmm2, xmm0, 0xb4
+   1423d214f: jmp 0x1423d2162
+
+##### 0x145F88CD0 @ 0x145f88cd0
+2 refs
+--- ref disp @ 0x1419133f8 (rva 0x19133f8)
+   1419133bc: iretd 
+   1419133bd: call 0x1423ad990
+   1419133c2: cmp rsi, qword ptr [rip + 0x454e06f]
+   1419133c9: mov ebx, eax
+   1419133cb: jne 0x1419134a7
+   1419133d1: mov eax, dword ptr [rsi + 0x208]
+   1419133d7: shr eax, 0x12
+   1419133da: test al, 1
+   1419133dc: je 0x1419134a7
+   1419133e2: mov rax, qword ptr [rdi]
+   1419133e5: mov rcx, rdi
+   1419133e8: call qword ptr [rax + 0x220]
+   1419133ee: test al, al
+   1419133f0: jne 0x1419134a7
+>> 1419133f6: cmp byte ptr [rip + 0x46758d4], al
+   1419133fc: jne 0x1419134a7
+   141913402: vmovsd xmm0, qword ptr [rsi + 0x8c]
+   14191340a: mov eax, dword ptr [rsi + 0x94]
+   141913410: lea rcx, [rdi + 0x2c0]
+   141913417: vmovss xmm6, dword ptr [rdi + 0x364]
+--- ref disp @ 0x1423d207b (rva 0x23d207b)
+   1423d203f: add byte ptr [rax], al
+   1423d2041: vmovups xmm0, xmmword ptr [rdi]
+   1423d2045: vandps xmm2, xmm0, xmmword ptr [rip + 0x178f453]   ; [0x143b614a0] f=0 q=0000000000000000
+   1423d204d: vshufps xmm1, xmm2, xmm2, 0x4e
+   1423d2052: vorps xmm3, xmm1, xmm2
+   1423d2056: vshufps xmm0, xmm3, xmm3, 0xb1
+   1423d205b: vorps xmm1, xmm0, xmm3
+   1423d205f: vcomiss xmm1, xmm8
+   1423d2064: jae 0x1423d2070
+   1423d2066: mov dword ptr [rbx + 0xd8], 0
+   1423d2070: mov eax, ecx
+   1423d2072: shr eax, 0x17
+   1423d2075: test al, 1
+   1423d2077: je 0x1423d20e7
+>> 1423d2079: cmp byte ptr [rip + 0x3bb6c50], 0
+   1423d2080: vbroadcastss xmm0, dword ptr [rbx + 0x350]
+   1423d2089: vmulps xmm2, xmm0, xmm6
+   1423d208d: je 0x1423d20c5
+   1423d208f: vmovups xmm1, xmmword ptr [rdi]
+   1423d2093: vmovss xmm2, dword ptr [rip + 0x3bb6c55]
+   1423d209b: vshufps xmm0, xmm1, xmm1, 0xaa
+
+##### 0x145F88CF0 @ 0x145f88cf0
+1 refs
+--- ref disp @ 0x1423d2097 (rva 0x23d2097)
+   1423d205b: vorps xmm1, xmm0, xmm3
+   1423d205f: vcomiss xmm1, xmm8
+   1423d2064: jae 0x1423d2070
+   1423d2066: mov dword ptr [rbx + 0xd8], 0
+   1423d2070: mov eax, ecx
+   1423d2072: shr eax, 0x17
+   1423d2075: test al, 1
+   1423d2077: je 0x1423d20e7
+   1423d2079: cmp byte ptr [rip + 0x3bb6c50], 0
+   1423d2080: vbroadcastss xmm0, dword ptr [rbx + 0x350]
+   1423d2089: vmulps xmm2, xmm0, xmm6
+   1423d208d: je 0x1423d20c5
+   1423d208f: vmovups xmm1, xmmword ptr [rdi]
+>> 1423d2093: vmovss xmm2, dword ptr [rip + 0x3bb6c55]
+   1423d209b: vshufps xmm0, xmm1, xmm1, 0xaa
+   1423d20a0: vcomiss xmm0, xmm2
+   1423d20a4: jae 0x1423d2181
+   1423d20aa: vmovaps xmm0, xmm2
+   1423d20ae: vshufps xmm0, xmm2, xmm2, 0
+   1423d20b3: vunpckhps xmm0, xmm1, xmm0
+   1423d20b7: vshufps xmm1, xmm1, xmm0, 0xb4

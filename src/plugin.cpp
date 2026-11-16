@@ -1,0 +1,247 @@
+#include "logger.h"
+#include "camera_hook.h"
+#include "swim_hook.h"
+#include "underwater_fx.h"
+
+#include "sfse/PluginAPI.h"
+#include "sfse_common/sfse_version.h"
+
+#include <algorithm>
+#include <cctype>
+#include <exception>
+#include <filesystem>
+#include <fstream>
+#include <string>
+
+#include <windows.h>
+
+namespace
+{
+Logger g_logger;
+DiveConfig g_config;
+UnderwaterFx::Config g_fxConfig;
+
+std::string trimCopy(std::string value)
+{
+    auto isSpace = [](unsigned char ch) { return std::isspace(ch) != 0; };
+    const auto begin = std::find_if_not(value.begin(), value.end(), isSpace);
+    const auto end = std::find_if_not(value.rbegin(), value.rend(), isSpace).base();
+    return begin >= end ? std::string{} : std::string(begin, end);
+}
+
+std::string toLowerAscii(std::string value)
+{
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return value;
+}
+
+bool parseBool(const std::string& value)
+{
+    const std::string v = toLowerAscii(value);
+    return v == "1" || v == "true" || v == "yes" || v == "on";
+}
+
+float parseFloat(const std::string& value, float fallback, float lo, float hi)
+{
+    try {
+        return std::clamp(std::stof(value), lo, hi);
+    } catch (...) {
+        return fallback;
+    }
+}
+
+// A single character ("C"), or a virtual-key code ("0x20", "32").
+int parseKey(const std::string& value, int fallback)
+{
+    if (value.size() == 1) {
+        return std::toupper(static_cast<unsigned char>(value[0]));
+    }
+    try {
+        return static_cast<int>(std::stoul(value, nullptr, 0));
+    } catch (...) {
+        return fallback;
+    }
+}
+
+void applyDiveKey(const std::string& key, const std::string& value)
+{
+    DiveConfig& c = g_config;
+    if (key == "enabled") c.enabled = parseBool(value);
+    else if (key == "diagnostics") c.diagnostics = parseBool(value);
+    else if (key == "dive_key") c.diveKey = parseKey(value, c.diveKey);
+    else if (key == "rise_key") c.riseKey = parseKey(value, c.riseKey);
+    else if (key == "pitch_steering") c.pitchSteering = parseBool(value);
+    else if (key == "pitch_axis") c.pitchAxis = value == "1" ? 1 : 0;
+    else if (key == "pitch_deadzone_degrees") c.pitchDeadzoneDeg = parseFloat(value, c.pitchDeadzoneDeg, 0.0f, 80.0f);
+    else if (key == "dive_speed") c.diveSpeed = parseFloat(value, c.diveSpeed, 0.1f, 20.0f);
+    else if (key == "rise_speed") c.riseSpeed = parseFloat(value, c.riseSpeed, 0.1f, 20.0f);
+    else if (key == "idle_rise_speed") c.idleRiseSpeed = parseFloat(value, c.idleRiseSpeed, -2.0f, 5.0f);
+    else if (key == "acceleration") c.acceleration = parseFloat(value, c.acceleration, 0.1f, 100.0f);
+    else if (key == "take_over_margin") c.takeOverMargin = parseFloat(value, c.takeOverMargin, 0.0f, 5.0f);
+    else g_logger.warn("Unknown [Dive] key '" + key + "'.");
+}
+
+std::uint32_t parseFormId(const std::string& value, std::uint32_t fallback)
+{
+    try {
+        return static_cast<std::uint32_t>(std::stoul(value, nullptr, 16));
+    } catch (...) {
+        return fallback;
+    }
+}
+
+// [Underwater] water = <form id hex>, <Kd red>, <Kd green>, <Kd blue>, <haze>, <haze r>, <haze g>, <haze b>
+void applyUnderwaterKey(const std::string& key, const std::string& value)
+{
+    UnderwaterFx::Config& c = g_fxConfig;
+    if (key == "enabled") c.enabled = parseBool(value);
+    else if (key == "diagnostics") c.diagnostics = parseBool(value);
+    else if (key == "start_depth") c.startDepth = parseFloat(value, c.startDepth, 0.0f, 20.0f);
+    else if (key == "adaptation") c.adaptation = parseFloat(value, c.adaptation, 0.0f, 1.0f);
+    else if (key == "tint_amount") c.tintAmount = parseFloat(value, c.tintAmount, 0.0f, 1.0f);
+    else if (key == "brightness_floor") c.brightnessFloor = parseFloat(value, c.brightnessFloor, 0.0f, 1.0f);
+    else if (key == "fade_per_second") c.fadePerSecond = parseFloat(value, c.fadePerSecond, 0.05f, 20.0f);
+    else if (key == "water_probe") c.waterProbe = parseBool(value);
+    else if (key == "experiment_key_a") c.experimentKeyA = parseKey(value, c.experimentKeyA);
+    else if (key == "caustics_height") c.causticsHeight = parseFloat(value, c.causticsHeight, 0.5f, 50.0f);
+    else if (key == "caustics_spin") c.causticsSpin = parseFloat(value, c.causticsSpin, -5.0f, 5.0f);
+    else if (key == "caustics_drift") c.causticsDrift = parseFloat(value, c.causticsDrift, 0.0f, 10.0f);
+    else if (key == "caustics") c.causticsEnabled = parseBool(value);
+    else if (key == "sun_probe_key") c.sunProbeKey = parseKey(value, c.sunProbeKey);
+    else if (key == "experiment_key_b") c.experimentKeyB = parseKey(value, c.experimentKeyB);
+    else if (key == "experiment_a" || key == "experiment_b") {
+        // "index*scale, index*scale, ..."
+        auto& list = c.experiments[key == "experiment_a" ? 0 : 1];
+        list.clear();
+        std::size_t start = 0;
+        while (start <= value.size()) {
+            const std::size_t comma = value.find(',', start);
+            const std::string item = trimCopy(value.substr(start, comma == std::string::npos ? std::string::npos : comma - start));
+            const std::size_t star = item.find('*');
+            if (star != std::string::npos) {
+                UnderwaterFx::Experiment e;
+                e.index = static_cast<int>(parseFloat(item.substr(0, star), -1.0f, -1.0f, 64.0f));
+                e.scale = parseFloat(item.substr(star + 1), 1.0f, -1000.0f, 1000.0f);
+                list.push_back(e);
+            }
+            if (comma == std::string::npos) break;
+            start = comma + 1;
+        }
+    }
+    else if (key == "fallback_imod") c.fallbackImod = parseFormId(value, c.fallbackImod);
+    else if (key == "water") {
+        std::string parts[8];
+        std::size_t start = 0;
+        int n = 0;
+        for (; n < 8; ++n) {
+            const std::size_t comma = value.find(',', start);
+            parts[n] = trimCopy(value.substr(start, comma == std::string::npos ? std::string::npos : comma - start));
+            if (comma == std::string::npos) { ++n; break; }
+            start = comma + 1;
+        }
+        UnderwaterFx::WaterProfile p{};
+        p.waterFormId = parseFormId(parts[0], 0);
+        if (!p.waterFormId || n < 4) {
+            g_logger.warn("[Underwater] water needs <form id>, <Kd r>, <Kd g>, <Kd b>[, <haze>, <r>, <g>, <b>]: '" +
+                          value + "'");
+            return;
+        }
+        for (int i = 0; i < 3; ++i) p.kd[i] = parseFloat(parts[1 + i], p.kd[i], 0.0f, 20.0f);
+        if (n >= 5) p.haze = parseFloat(parts[4], p.haze, 0.0f, 1.0f);
+        for (int i = 0; i < 3 && 5 + i < n; ++i) p.hazeColour[i] = parseFloat(parts[5 + i], p.hazeColour[i], 0.0f, 1.0f);
+        c.profiles.push_back(p);
+    } else g_logger.warn("Unknown [Underwater] key '" + key + "'.");
+}
+
+
+void applyIniConfig()
+{
+    const std::filesystem::path iniPath = std::filesystem::path("Data") / "SFSE" / "Plugins" / "PlayerDiving.ini";
+    std::ifstream stream(iniPath);
+    if (!stream.is_open()) {
+        g_logger.info("Config not found at " + iniPath.string() + ", using defaults.");
+        return;
+    }
+    std::string line, section;
+    while (std::getline(stream, line)) {
+        std::string s = trimCopy(line);
+        if (s.empty() || s[0] == ';' || s[0] == '#') continue;
+        if (s.front() == '[' && s.back() == ']') {
+            section = toLowerAscii(trimCopy(s.substr(1, s.size() - 2)));
+            continue;
+        }
+        const std::size_t eq = s.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string key = toLowerAscii(trimCopy(s.substr(0, eq)));
+        std::string value = trimCopy(s.substr(eq + 1));
+        if (const auto sc = value.find(';'); sc != std::string::npos) value = trimCopy(value.substr(0, sc));
+        if (key == "loglevel" && !value.empty()) {
+            if (!g_logger.setLevelFromString(value)) g_logger.warn("Invalid log level '" + value + "'.");
+        } else if (section == "dive") {
+            applyDiveKey(key, value);
+        } else if (section == "underwater") {
+            applyUnderwaterKey(key, value);
+        }
+    }
+}
+}
+
+extern "C"
+{
+__declspec(dllexport) SFSEPluginVersionData SFSEPlugin_Version = {
+    SFSEPluginVersionData::kVersion,
+    1,
+    "PlayerDiving",
+    "comespm",
+    SFSEPluginVersionData::kAddressIndependence_AddressLibraryV2,
+    SFSEPluginVersionData::kStructureIndependence_NoStructs,
+    { RUNTIME_VERSION_1_15_222, 0 },
+    0,
+    0,
+    0
+};
+}
+
+extern "C" __declspec(dllexport) bool SFSEPlugin_Load(const SFSEInterface* sfse)
+{
+    try {
+        if (!g_logger.initialize()) {
+            return false;
+        }
+        applyIniConfig();
+        g_logger.info("PlayerDiving load start.");
+        if (!SwimHook::install(g_logger, g_config)) {
+            g_logger.error("PlayerDiving: swim hooks not installed; vanilla swimming unchanged.");
+            return true;
+        }
+        CameraHook::install(sfse, g_logger);
+        UnderwaterFx::install(sfse, g_logger, g_fxConfig);
+        // Temp effects (the caustics art) die with the old world on a load: reset so they re-attach on the next swim.
+        if (auto* messaging = static_cast<SFSEMessagingInterface*>(sfse->QueryInterface(kInterface_Messaging))) {
+            messaging->RegisterListener(sfse->GetPluginHandle(), "SFSE", [](SFSEMessagingInterface::Message* msg) {
+                if (msg && (msg->type == SFSEMessagingInterface::kMessage_PreLoadGame ||
+                            msg->type == SFSEMessagingInterface::kMessage_PostLoadGame)) {
+                    UnderwaterFx::onGameLoad();
+                }
+            });
+        }
+        g_logger.info(std::string("PlayerDiving loaded (dive control ") + (g_config.enabled ? "on" : "off") +
+                      ", diagnostics " + (g_config.diagnostics ? "on" : "off") + ").");
+        return true;
+    } catch (const std::exception& ex) {
+        g_logger.error(std::string("Unhandled exception in SFSEPlugin_Load: ") + ex.what());
+        return false;
+    } catch (...) {
+        g_logger.error("Unhandled unknown exception in SFSEPlugin_Load.");
+        return false;
+    }
+}
+
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
+{
+    if (reason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(module);
+    }
+    return TRUE;
+}

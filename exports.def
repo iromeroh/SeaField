@@ -1,0 +1,5 @@
+LIBRARY PlayerDiving
+
+EXPORTS
+    SFSEPlugin_Load
+    SFSEPlugin_Version DATA

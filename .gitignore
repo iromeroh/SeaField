@@ -1,0 +1,8 @@
+build-vs/
+build/
+stage/
+backups/
+__pycache__/
+*.pyc
+research/work/
+research/out/*.log

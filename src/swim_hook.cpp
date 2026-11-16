@@ -1,0 +1,410 @@
+#include "swim_hook.h"
+#include "underwater_fx.h"
+
+#include "RE/A/AIProcess.h"
+#include "RE/A/Actor.h"
+#include "RE/IDs_VTABLE.h"
+#include "RE/P/PlayerCamera.h"
+#include "RE/P/PlayerCharacter.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+
+#include <windows.h>
+
+namespace
+{
+// bhkCharacterController fields read by the vanilla swim step (research/FINDINGS.md, 1.16.244). Inferred from the
+// disassembly; the diagnostics log prints them so the guesses can be checked in game.
+constexpr std::size_t kDeltaTime = 0x0C8;     // float, step seconds (multiplies gravity)
+constexpr std::size_t kVelocity = 0x0D0;      // float[4], the velocity the step edits
+constexpr std::size_t kZOffset = 0x138;       // float, subtracted from position z before the depth tests
+constexpr std::size_t kFlags = 0x320;         // uint32; bit 10 = leave swimming, bit 23 = below float line, bit 31 = ?
+constexpr std::size_t kStateId = 0x328;       // int32
+constexpr std::size_t kWaterZ = 0x340;        // float, water surface height
+constexpr std::size_t kGravityScale = 0x350;  // float
+constexpr std::size_t kSubmerged = 0x364;     // float, compared with 0.5
+constexpr std::size_t kSubmergedSpan = 0x368; // float
+constexpr std::size_t kPlayerRules = 0x3E8;   // int32, 1 = player float rules (fPlayerWaterSurface etc.)
+constexpr std::size_t kGetPositionSlot = 0x238 / sizeof(void*);   // vfunc: (out float[4], int 0)
+
+constexpr std::size_t kSimulateSlot = 8;   // bhkCharacterState vfunc: physics step (this, controller)
+
+using Simulate = std::uintptr_t (*)(void* state, void* controller, void* a3, void* a4);
+using GetPosition = void* (*)(void* controller, float* out, int flags);
+
+Logger* g_logger = nullptr;
+DiveConfig g_config;
+Simulate g_origSwim = nullptr;
+Simulate g_origFloat = nullptr;
+
+struct Sample
+{
+    float pos[4]{};
+    float vel[4]{};
+    float dt{}, zOffset{}, waterZ{}, gravityScale{}, submerged{}, submergedSpan{};
+    std::uint32_t flags{};
+    std::int32_t stateId{}, playerRules{};
+};
+
+// --- raw reads, SEH only (no C++ objects in these frames) ---
+
+void* playerController()
+{
+    __try {
+        auto* player = RE::PlayerCharacter::GetSingleton();
+        if (!player || !player->currentProcess || !player->currentProcess->middleHigh) {
+            return nullptr;
+        }
+        return player->currentProcess->middleHigh->charController.get();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+// The player camera's root node, world transform (NiAVObject::world at +0x80: rotate 3 x float[4], translate at
+// +0x30). The player reference's angle.x is always 0 (P0 log), so pitch must come from the camera.
+struct CameraInfo
+{
+    float pos[3]{};
+    float rot[3][4]{};
+    int firstPerson{ -1 };
+};
+
+bool readCamera(CameraInfo& c)
+{
+    __try {
+        auto* camera = RE::PlayerCamera::GetSingleton();
+        if (!camera || !camera->cameraRoot) {
+            return false;
+        }
+        auto* node = reinterpret_cast<const std::uint8_t*>(camera->cameraRoot.get());
+        const float* rot = reinterpret_cast<const float*>(node + 0x80);
+        const float* pos = reinterpret_cast<const float*>(node + 0x80 + 0x30);
+        for (int r = 0; r < 3; ++r) {
+            c.pos[r] = pos[r];
+            for (int k = 0; k < 4; ++k) {
+                c.rot[r][k] = rot[r * 4 + k];
+            }
+        }
+        c.firstPerson = camera->IsInFirstPerson() ? 1 : 0;
+        return std::isfinite(c.pos[2]);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Bethesda pitch sign: positive looks down. Which matrix axis is "forward" is checked by the P0 log
+// (fwdCol/fwdRow); INI pitch_axis picks it.
+float cameraPitch(const CameraInfo& c, int axis)
+{
+    const float fz = axis == 0 ? c.rot[2][1] : c.rot[1][2];
+    return -std::asin(std::clamp(fz, -1.0f, 1.0f));
+}
+
+bool playerRefZ(float& z)
+{
+    __try {
+        auto* player = RE::PlayerCharacter::GetSingleton();
+        if (!player) {
+            return false;
+        }
+        z = player->data.location.z;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+template <class T>
+T field(void* base, std::size_t offset)
+{
+    return *reinterpret_cast<T*>(static_cast<std::uint8_t*>(base) + offset);
+}
+
+bool readSample(void* ctrl, Sample& s)
+{
+    __try {
+        auto** vtbl = *reinterpret_cast<void***>(ctrl);
+        alignas(16) float pos[4]{};
+        reinterpret_cast<GetPosition>(vtbl[kGetPositionSlot])(ctrl, pos, 0);
+        for (int i = 0; i < 4; ++i) {
+            s.pos[i] = pos[i];
+            s.vel[i] = field<float>(ctrl, kVelocity + 4 * i);
+        }
+        s.dt = field<float>(ctrl, kDeltaTime);
+        s.zOffset = field<float>(ctrl, kZOffset);
+        s.flags = field<std::uint32_t>(ctrl, kFlags);
+        s.stateId = field<std::int32_t>(ctrl, kStateId);
+        s.waterZ = field<float>(ctrl, kWaterZ);
+        s.gravityScale = field<float>(ctrl, kGravityScale);
+        s.submerged = field<float>(ctrl, kSubmerged);
+        s.submergedSpan = field<float>(ctrl, kSubmergedSpan);
+        s.playerRules = field<std::int32_t>(ctrl, kPlayerRules);
+        return std::isfinite(s.pos[2]) && std::isfinite(s.waterZ);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool writeVerticalVelocity(void* ctrl, float vz)
+{
+    __try {
+        *reinterpret_cast<float*>(static_cast<std::uint8_t*>(ctrl) + kVelocity + 8) = vz;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// PlayerCamera +0x2E5: set by PlayerCamera::ToggleFreeCameraMode while a free camera is active (vanilla tfc or
+// FreeCameraSFSE; research/FINDINGS.md). Read-only, from the physics thread.
+bool cameraIsFree()
+{
+    __try {
+        auto* camera = RE::PlayerCamera::GetSingleton();
+        return camera && *(reinterpret_cast<const std::uint8_t*>(camera) + 0x2E5) != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// --- input ---
+
+bool gameHasFocus()
+{
+    HWND window = GetForegroundWindow();
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    return pid == GetCurrentProcessId();
+}
+
+bool keyDown(int vk)
+{
+    return vk > 0 && (GetAsyncKeyState(vk) & 0x8000) != 0;
+}
+
+// --- dive state (touched only from the player's swim step) ---
+
+struct DiveState
+{
+    bool diving{ false };
+    float vz{ 0.0f };            // our vertical speed last step
+    ULONGLONG lastLog{ 0 };
+    ULONGLONG lastStep{ 0 };
+    std::uint32_t steps{ 0 };
+    std::uint32_t otherSteps{ 0 };   // swim steps of other controllers since the last log
+    std::uint32_t floatSteps{ 0 };   // floating-state steps of the player since the last log
+};
+DiveState g_dive;
+std::atomic<bool> g_publicDiving{ false };
+std::atomic<ULONGLONG> g_publicDivingTick{ 0 };
+
+float approach(float current, float target, float maxDelta)
+{
+    if (current < target) {
+        return (std::min)(current + maxDelta, target);
+    }
+    return (std::max)(current - maxDelta, target);
+}
+
+void logSample(const char* tag, const Sample& s, const Sample& after, float depth, float wanted, float pitch,
+               float refZ)
+{
+    char line[640];
+    std::snprintf(line, sizeof(line),
+                  "[%s] pos=(%.2f,%.2f,%.2f) refZ=%.2f waterZ=%.2f depth=%.2f vel=(%.2f,%.2f,%.2f)->vz %.2f "
+                  "wanted=%.2f diving=%d pitch=%.1f dt=%.4f zOff=%.3f flags=%08X state=%d rules=%d gScale=%.3f "
+                  "sub=%.3f span=%.3f steps=%u other=%u float=%u",
+                  tag, s.pos[0], s.pos[1], s.pos[2], refZ, s.waterZ, depth, s.vel[0], s.vel[1], s.vel[2],
+                  after.vel[2], wanted, g_dive.diving ? 1 : 0, pitch * 57.29578f, s.dt, s.zOffset, s.flags,
+                  s.stateId, s.playerRules, s.gravityScale, s.submerged, s.submergedSpan, g_dive.steps,
+                  g_dive.otherSteps, g_dive.floatSteps);
+    g_logger->info(line);
+}
+
+// The player's wanted vertical speed underwater, or NaN for "no input".
+float inputVerticalSpeed(const Sample& before, float pitch, bool focus)
+{
+    const DiveConfig& c = g_config;
+    if (cameraIsFree()) {
+        return std::nanf("");   // a free camera (FreeCameraSFSE, vanilla tfc) owns the keys meanwhile
+    }
+    if (focus && keyDown(c.diveKey)) {
+        return -c.diveSpeed;
+    }
+    if (focus && keyDown(c.riseKey)) {
+        return c.riseSpeed;
+    }
+    if (c.pitchSteering) {
+        const float horizontal = std::sqrt(before.vel[0] * before.vel[0] + before.vel[1] * before.vel[1]);
+        const float deadzone = c.pitchDeadzoneDeg / 57.29578f;
+        if (horizontal > 0.5f && std::fabs(pitch) > deadzone) {
+            // Bethesda pitch: positive looks down.
+            const float speed = (std::min)(horizontal, pitch > 0 ? c.diveSpeed : c.riseSpeed);
+            return -std::sin(pitch) * speed;
+        }
+    }
+    return std::nanf("");
+}
+
+void playerSwimStep(void* ctrl, const Sample& before)
+{
+    Sample after{};
+    if (!readSample(ctrl, after)) {
+        return;
+    }
+    float refZ = 0.0f;
+    playerRefZ(refZ);
+    CameraInfo cam{};
+    const bool haveCamera = readCamera(cam);
+    if (haveCamera) {
+        UnderwaterFx::reportCameraDepth(after.waterZ - cam.pos[2]);
+        UnderwaterFx::reportWaterSurface(after.waterZ);
+    }
+    const float pitch = haveCamera ? cameraPitch(cam, g_config.pitchAxis) : 0.0f;
+
+    const ULONGLONG now = GetTickCount64();
+    if (now - g_dive.lastStep > 1000) {
+        // A fresh swim session (just entered the water or loaded a save).
+        g_dive.diving = false;
+        g_dive.vz = 0.0f;
+        if (g_config.diagnostics) {
+            g_logger->info("Player entered the swimming state.");
+        }
+    }
+    g_dive.lastStep = now;
+    ++g_dive.steps;
+
+    const float floatDepth = 1.2f;   // fPlayerWaterSurface:Havok default; refined once logs confirm the reference
+    const float depth = after.waterZ - after.pos[2];
+    const float dt = (after.dt > 0.0f && after.dt < 0.1f) ? after.dt : (1.0f / 60.0f);
+
+    float wanted = std::nanf("");
+    if (g_config.enabled) {
+        const float input = inputVerticalSpeed(before, pitch, gameHasFocus());
+        if (!g_dive.diving && std::isfinite(input) && input < 0.0f) {
+            g_dive.diving = true;
+            g_dive.vz = after.vel[2];
+        }
+        if (g_dive.diving) {
+            wanted = std::isfinite(input) ? input : g_config.idleRiseSpeed;
+            // Back near the float line and not pushing down: hand the body back to vanilla surface swimming.
+            if (depth < floatDepth + g_config.takeOverMargin && wanted >= 0.0f) {
+                g_dive.diving = false;
+            } else {
+                g_dive.vz = approach(g_dive.vz, wanted, g_config.acceleration * dt);
+                writeVerticalVelocity(ctrl, g_dive.vz);
+                after.vel[2] = g_dive.vz;
+            }
+        }
+    }
+
+    g_publicDiving.store(g_dive.diving, std::memory_order_relaxed);
+    g_publicDivingTick.store(now, std::memory_order_relaxed);
+
+    if (g_config.diagnostics && now - g_dive.lastLog >= 1000) {
+        g_dive.lastLog = now;
+        logSample("swim", before, after, depth, wanted, pitch, refZ);
+        if (haveCamera) {
+            // camZ - waterZ > 0 means the camera is above the surface; camZ - refZ is the eye height it keeps.
+            char line[400];
+            std::snprintf(line, sizeof(line),
+                          "[cam] firstPerson=%d camZ=%.2f camAboveWater=%.2f camAboveBody=%.2f "
+                          "fwdCol=(%.2f,%.2f,%.2f) fwdRow=(%.2f,%.2f,%.2f) pitchCol=%.1f pitchRow=%.1f",
+                          cam.firstPerson, cam.pos[2], cam.pos[2] - after.waterZ, cam.pos[2] - refZ,
+                          cam.rot[0][1], cam.rot[1][1], cam.rot[2][1], cam.rot[1][0], cam.rot[1][1], cam.rot[1][2],
+                          cameraPitch(cam, 0) * 57.29578f, cameraPitch(cam, 1) * 57.29578f);
+            g_logger->info(line);
+        } else {
+            g_logger->info("[cam] player camera not readable");
+        }
+        g_dive.steps = 0;
+        g_dive.otherSteps = 0;
+        g_dive.floatSteps = 0;
+    }
+}
+
+std::int32_t playerRulesOf(void* ctrl)
+{
+    __try {
+        return field<std::int32_t>(ctrl, kPlayerRules);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
+// If CommonLibSF's process layout were wrong we would never match the player: report controllers that run the
+// player float rules ([ctrl+0x3E8] == 1) but aren't the one we resolved.
+void reportUnmatched(void* ctrl, void* player)
+{
+    static std::atomic<ULONGLONG> last{ 0 };
+    const ULONGLONG now = GetTickCount64();
+    if (!g_config.diagnostics || now - last.load() < 5000 || playerRulesOf(ctrl) != 1) {
+        return;
+    }
+    last = now;
+    char line[200];
+    std::snprintf(line, sizeof(line),
+                  "Swim step for a controller with player float rules (%p) that isn't the resolved player "
+                  "controller (%p).", ctrl, player);
+    g_logger->warn(line);
+}
+
+std::uintptr_t hookSwim(void* state, void* ctrl, void* a3, void* a4)
+{
+    void* player = playerController();
+    if (!ctrl || ctrl != player) {
+        ++g_dive.otherSteps;   // racy counter, diagnostics only
+        if (ctrl) {
+            reportUnmatched(ctrl, player);
+        }
+        return g_origSwim(state, ctrl, a3, a4);
+    }
+    Sample before{};
+    const bool ok = readSample(ctrl, before);
+    const std::uintptr_t result = g_origSwim(state, ctrl, a3, a4);
+    if (ok) {
+        playerSwimStep(ctrl, before);
+    }
+    return result;
+}
+
+std::uintptr_t hookFloat(void* state, void* ctrl, void* a3, void* a4)
+{
+    if (ctrl && ctrl == playerController()) {
+        ++g_dive.floatSteps;
+    }
+    return g_origFloat(state, ctrl, a3, a4);
+}
+}
+
+bool SwimHook::isDiving()
+{
+    return g_publicDiving.load(std::memory_order_relaxed) &&
+           GetTickCount64() - g_publicDivingTick.load(std::memory_order_relaxed) < 500;
+}
+
+bool SwimHook::install(Logger& logger, const DiveConfig& config)
+{
+    g_logger = &logger;
+    g_config = config;
+    try {
+        REL::Relocation<std::uintptr_t> swim{ RE::VTABLE::bhkCharacterStateSwimming[0] };
+        g_origSwim = reinterpret_cast<Simulate>(swim.write_vfunc(kSimulateSlot, &hookSwim));
+        REL::Relocation<std::uintptr_t> floating{ RE::VTABLE::bhkCharacterStateFloating[0] };
+        g_origFloat = reinterpret_cast<Simulate>(floating.write_vfunc(kSimulateSlot, &hookFloat));
+        char line[200];
+        std::snprintf(line, sizeof(line), "Swim hooks installed: swimming vtable %p, floating vtable %p.",
+                      reinterpret_cast<void*>(swim.address()), reinterpret_cast<void*>(floating.address()));
+        logger.info(line);
+        return true;
+    } catch (const std::exception& ex) {
+        logger.error(std::string("Swim hook install failed: ") + ex.what());
+        return false;
+    }
+}

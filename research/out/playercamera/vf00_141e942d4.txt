@@ -1,0 +1,20 @@
+141e942d4: sub rcx, 0x68
+141e942d8: jmp 0x141e8a010
+141e942dd: int3 
+141e942de: int3 
+141e942df: int3 
+141e942e0: sub rcx, 0x88
+141e942e7: jmp 0x141e8a010
+141e942ec: sub rcx, 0x70
+141e942f0: jmp 0x141e8a010
+141e942f5: int3 
+141e942f6: int3 
+141e942f7: int3 
+141e942f8: sub rcx, 0x90
+141e942ff: jmp 0x141e8a010
+141e94304: sub rcx, 0x58
+141e94308: jmp 0x141e88c70
+141e9430d: int3 
+141e9430e: int3 
+141e9430f: int3 
+141e94310: sub rcx, 0x58

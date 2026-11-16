@@ -1,0 +1,66 @@
+; PlayerDiving: copy to Data\SFSE\Plugins\PlayerDiving.ini
+; Log: Documents\My Games\Starfield\SFSE\Logs\PlayerDiving.log
+
+[General]
+loglevel = info
+
+[Dive]
+; false = only log the swim controller (vanilla swimming untouched)
+enabled = true
+; once-per-second log line while the player swims
+diagnostics = true
+; hold to swim down / up: a letter, or a virtual-key code (0x20 = Space)
+dive_key = C
+rise_key = 0x20
+; swimming forward while looking down/up also dives/rises
+pitch_steering = true
+pitch_deadzone_degrees = 15
+; which camera axis is "forward" for look-to-dive (0 or 1; set from the [cam] log lines)
+pitch_axis = 0
+; metres per second
+dive_speed = 2.0
+rise_speed = 2.5
+; drift up with no input underwater (0 = neutral buoyancy, hover in place)
+idle_rise_speed = 0.15
+; m/s^2 towards the wanted vertical speed (lower = floatier)
+acceleration = 4.0
+; metres below the vanilla float line (1.2 m) before control returns to vanilla surface swimming
+take_over_margin = 0.25
+
+[Underwater]
+; Physically based underwater optics (first-person camera underwater; needs PlayerDiving.esm).
+; Per colour channel the light surviving at the camera depth d is T = exp(-Kd * d) (Beer-Lambert);
+; the screen takes T's hue, and the eye adapts to most of the brightness loss.
+enabled = true
+diagnostics = true
+; camera metres below the surface before the optics start
+start_depth = 0.2
+; 0 = the full brightness loss shows, 1 = only the colour shift (eye fully adapted)
+adaptation = 0.75
+; colour tint blend at total light loss
+tint_amount = 0.85
+; never darker than this (abyssal dives stay playable)
+brightness_floor = 0.04
+; fade in/out speed when the camera crosses the surface
+fade_per_second = 2.0
+; per water form (repeatable), Kd in 1/m for red/green/blue, then optional haze 0-1 and haze colour rgb:
+; water = <form id hex>, <Kd r>, <Kd g>, <Kd b>, <haze>, <r>, <g>, <b>
+; built in (Starfield.esm):
+;   OceanClear 560CF  0.33 0.060 0.022  haze 0.05   (Jerlov I: blue, clear for tens of metres)
+;   OceanDark  560D0  0.40 0.120 0.110  haze 0.15   (Jerlov III)
+;   ClearLake  1C0CC  0.42 0.130 0.170  haze 0.12   (coastal 1)
+;   OceanAlgae 560D1  0.55 0.280 0.550  haze 0.30   (phytoplankton: green)
+;   Algae     104792  0.70 0.400 0.900  haze 0.45   (bloom)
+;   Silt      190D1F  1.10 1.000 1.300  haze 0.65   (sediment: olive, opaque in a few metres)
+;   MudBrown  1806D3  1.40 1.700 2.600  haze 0.80   (sediment + dissolved organics: red-brown)
+;   Sulfuric    17E9  0.60 0.550 1.600  haze 0.40   (yellow)
+;   Nitrogen  396C63 / Methane 396C64 (alien cryogenic liquids), Clear 18, ClearSterile 62BE5, Puddle 64B08
+; water = 1806D3, 1.4, 1.7, 2.6, 0.8, 0.30, 0.19, 0.09
+
+; --- caustics: while you swim, a caustic light sits on the surface above you along the sun ray (off at night),
+; spinning and drifting like waves; deeper = farther from it = dimmer, gone past ~20 m ---
+caustics = true
+; metres above you, spin around the light axis (radians/s), radius of the slow drift circle (metres)
+caustics_height = 5.0
+caustics_spin = 0.08
+caustics_drift = 0.6

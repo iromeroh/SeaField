@@ -1,0 +1,9 @@
+141e9ac30: vmovss xmm0, dword ptr [rcx + 0x190]
+141e9ac38: vsubss xmm1, xmm0, dword ptr [rdx]
+141e9ac3c: vmovss xmm0, dword ptr [rcx + 0x194]
+141e9ac44: vmovss dword ptr [rcx + 0x190], xmm1
+141e9ac4c: vsubss xmm1, xmm0, dword ptr [rdx + 4]
+141e9ac51: vmovss xmm0, dword ptr [rcx + 0x198]
+141e9ac59: vmovss dword ptr [rcx + 0x194], xmm1
+141e9ac61: vsubss xmm1, xmm0, dword ptr [rdx + 8]
+141e9ac66: vmovss xmm0, dword ptr [rcx + 0x19c]

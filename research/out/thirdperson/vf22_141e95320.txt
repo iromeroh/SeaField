@@ -1,0 +1,24 @@
+141e95320: cmp byte ptr [rcx + 0x288], 0
+141e95327: jne 0x141e95353
+141e95329: mov rax, qword ptr [rip + 0x434d0b0]
+141e95330: test rax, rax
+141e95333: je 0x141e95350
+141e95335: cmp byte ptr [rax + 0xb2], 0
+141e9533c: je 0x141e95350
+141e9533e: vmovss xmm0, dword ptr [rip + 0x40c0102]
+141e95346: vcomiss xmm0, dword ptr [rax + 0xac]
+141e9534e: jb 0x141e95353
+141e95350: xor al, al
+141e95352: ret 
+141e95353: mov al, 1
+141e95355: ret 
+141e95356: int3 
+141e95357: int3 
+141e95358: int3 
+141e95359: int3 
+141e9535a: int3 
+141e9535b: int3 
+141e9535c: int3 
+141e9535d: int3 
+141e9535e: int3 
+141e9535f: int3 
