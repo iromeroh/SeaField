@@ -175,6 +175,10 @@ void applyShaderKey(const std::string& key, const std::string& value)
         else if (key == "shafts") c.shafts = std::stof(value);
         else if (key == "shaft_scale") c.shaftScale = std::stof(value);
         else if (key == "glint") c.glint = std::stof(value);
+        else if (key == "wave_size") c.waveSize = std::stof(value);
+        else if (key == "wave_speed") c.waveSpeed = std::stof(value);
+        else if (key == "wave_chop") c.waveChop = std::stof(value);
+        else if (key == "wind_effect") c.windEffect = std::stof(value);
     } catch (const std::exception&) {
         g_logger.warn("Invalid [Shader] value for '" + key + "': '" + value + "'.");
     }

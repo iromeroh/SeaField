@@ -109,6 +109,15 @@ surface_brightness = 3.0
 surface_blend = 0.85
 ; brightness of the sun's glare through the surface
 glint = 20
+; --- surface waves seen from below (they follow the weather's wind) ---
+; size multiplier: higher = longer, broader waves
+wave_size = 1.0
+; speed multiplier: higher = faster waves
+wave_speed = 1.0
+; how steeply the waves tilt the surface in calm weather: higher = more broken-up sky, bigger glitter
+wave_chop = 0.35
+; 0..1: how much wind grows, speeds up and steepens the waves (0 = always a light breeze)
+wind_effect = 1.0
 ; --- light shafts (sunlight focused by the waves, daytime only) ---
 ; 0..1: how strong the shafts are (0 = off)
 shafts = 0.8

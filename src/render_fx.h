@@ -29,6 +29,10 @@ struct Config
     float shafts{ 0.8f };             // 0..1: light shaft contrast
     float shaftScale{ 0.15f };        // pattern frequency (1/m): higher = thinner, more numerous shafts
     float glint{ 20.0f };             // sun glint brightness through the window
+    float waveSize{ 1.0f };           // surface wave size multiplier (bigger = longer waves)
+    float waveSpeed{ 1.0f };          // surface wave speed multiplier
+    float waveChop{ 0.35f };          // how steeply the waves tilt the surface in calm weather
+    float windEffect{ 1.0f };         // 0..1: how much the weather's wind grows, speeds and steepens the waves
 };
 
 // Main thread, every frame: the water state from UnderwaterFx.
@@ -41,6 +45,8 @@ struct WaterView
     float toSun[3]{ 0.0f, 0.0f, 1.0f };   // underwater (refracted) direction towards the sun, world, z up
     float daylight{ 0.0f };      // 0 night .. 1 day
     float surfaceGain{ 1.0f };   // live multiplier of surface brightness
+    float wind{ -1.0f };         // 0..1 weather wind strength, < 0 unknown
+    float windDir[2]{ 1.0f, 0.0f };   // world xy direction the wind blows towards
 };
 
 bool install(Logger& logger, const Config& config);

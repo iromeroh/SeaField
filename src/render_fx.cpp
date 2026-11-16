@@ -27,7 +27,7 @@ constexpr std::size_t kExecuteSlot = 7;
 constexpr int kSceneSlot = 2;
 constexpr int kDepthSlot = 6;
 constexpr UINT kRing = 64;
-constexpr UINT kNumConstants = 44;   // 11 float4, see the shader cbuffer   // descriptor ring (frames in flight x draws per frame, generously)
+constexpr UINT kNumConstants = 48;   // 12 float4, see the shader cbuffer   // descriptor ring (frames in flight x draws per frame, generously)
 constexpr D3D12_RESOURCE_STATES kSceneState =
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
@@ -610,7 +610,8 @@ cbuffer Params : register(b0)
     float4 row3;
     float4 misc;         // x max distance, y time (s), z shafts 0..1, w shaft frequency (1/m)
     float4 camScreen;    // xy camera world xy (wrapped), z width, w height
-    float4 misc2;        // x surface blend 0..1, y camera ok (0/1)
+    float4 misc2;        // x surface blend 0..1, y camera ok (0/1), z wave steepness, w wave speed
+    float4 waves;        // x wave frequency multiplier, yz wind direction (world xy), w unused
 };
 
 float4 VS(uint id : SV_VertexID) : SV_Position
@@ -634,9 +635,14 @@ float focus(float2 p, float t)
     float r = 1 - abs(a + b - 1);
     return r * r * r * r;
 }
+// two noise octaves drifting downwind (waves.yz), the small ripples faster and slightly across the wind
 float waveHeight(float2 p, float t)
 {
-    return vnoise(p * 0.9 + float2(t * 0.35, t * 0.21)) + 0.5 * vnoise(p * 2.3 - float2(t * 0.27, t * 0.4));
+    float2 w = waves.yz;
+    float2 across = float2(-w.y, w.x);
+    float sp = misc2.w;
+    p *= waves.x;
+    return vnoise(p * 0.9 - w * t * 0.35 * sp) + 0.5 * vnoise(p * 2.3 - (w * 0.8 + across * 0.3) * t * 0.6 * sp);
 }
 // surface normal (z up) of the animated waves at world xy p
 float3 waveNormal(float2 p, float t, float amp)
@@ -724,7 +730,7 @@ PSOut PS(float4 pos : SV_Position)
         // the surface from below: animated waves tilt it; within the critical angle (48.6 degrees from the local
         // normal) it shows the sky (Snell's window), brightest at the rim; outside, the deep water mirrored
         float2 hit = camScreen.xy + d.xy * tSurf;
-        float3 n = waveNormal(hit, misc.y, 0.35);
+        float3 n = waveNormal(hit, misc.y, misc2.z);
         float cosN = dot(d, n);
         float win = smoothstep(0.645, 0.675, cosN);
         float rim = exp(-pow((cosN - 0.665) / 0.02, 2)) * 0.6;
@@ -978,6 +984,11 @@ void drawWater(void* ctx, void* res)
     const float gain = g_cfg.inscatterScale;
     const float sky = g_cfg.surfaceBrightness * v.surfaceGain * v.daylight;
     const float seconds = static_cast<float>(GetTickCount64() % 3600000ull) / 1000.0f;
+    // wind (0..1; unknown = a light breeze): bigger, faster, steeper waves
+    const float wind = (v.wind >= 0.0f ? v.wind : 0.3f) * g_cfg.windEffect + (1.0f - g_cfg.windEffect) * 0.3f;
+    const float size = 0.7f + 1.3f * wind;
+    const float speed = g_cfg.waveSpeed * (0.6f + 1.6f * wind);
+    const float steep = g_cfg.waveChop * (0.6f + 1.4f * wind);
     const float constants[kNumConstants] = {
         v.kd[0] * ds, v.kd[1] * ds, v.kd[2] * ds, nearPlane,
         v.kd[0], v.kd[1], v.kd[2], (std::min)(1.0f, v.strength),
@@ -990,7 +1001,8 @@ void drawWater(void* ctx, void* res)
         g_cfg.maxDistance, seconds, g_cfg.shafts, g_cfg.shaftScale,
         std::fmod(cam.pos[0], 1000.0f), std::fmod(cam.pos[1], 1000.0f), static_cast<float>(sd.Width),
         static_cast<float>(sd.Height),
-        g_cfg.surfaceBlend, cam.ok ? 1.0f : 0.0f, 0.0f, 0.0f,
+        g_cfg.surfaceBlend, cam.ok ? 1.0f : 0.0f, steep, speed,
+        1.0f / (g_cfg.waveSize * size), v.windDir[0], v.windDir[1], 0.0f,
     };
     const D3D12_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(sd.Width), static_cast<float>(sd.Height), 0.0f, 1.0f };
     const D3D12_RECT sc{ 0, 0, static_cast<LONG>(sd.Width), static_cast<LONG>(sd.Height) };

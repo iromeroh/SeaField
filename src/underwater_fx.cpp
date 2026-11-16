@@ -1109,15 +1109,29 @@ void publishWaterView(float depth)
         v.inscatter[c] = wp.hazeColour[c] * std::exp(-wp.kd[c] * v.cameraDepth) * g_fx.inscatterGain * light;
     }
     v.surfaceGain = g_fx.surfaceGain;
+    // Weather wind: CommonLib Sky::windSpeed at +0xEC4 (unverified in 1.16.244; the neighbours are logged below)
+    float skyWind[8]{};
+    if (v.strength > 0.0f) {
+        if (void* sky = currentSky()) {
+            copyFloats(skyWind, reinterpret_cast<const float*>(static_cast<const std::uint8_t*>(sky) + 0xEB8), 8);
+            const float w = skyWind[3];   // +0xEC4
+            if (w >= 0.0f && w <= 1.5f) {
+                v.wind = (std::min)(1.0f, w);
+            }
+        }
+    }
     RenderFx::publish(v);
 
     static ULONGLONG lastLog = 0;
     const ULONGLONG now = GetTickCount64();
     if (g_config.diagnostics && v.strength > 0.0f && now - lastLog > 5000) {
         lastLog = now;
-        char line[200];
-        std::snprintf(line, sizeof(line), "[fx] shader view: hour %.2f daylight %.2f (hour %.2f, sun elevation %.2f)",
-                      hour, v.daylight, byHour, elevation);
+        char line[320];
+        std::snprintf(line, sizeof(line),
+                      "[fx] shader view: hour %.2f daylight %.2f (hour %.2f, sun elevation %.2f) wind %.2f | sky+0xEB8..: "
+                      "%.3f %.3f %.3f [%.3f] %.3f %.3f %.3f %.3f",
+                      hour, v.daylight, byHour, elevation, v.wind, skyWind[0], skyWind[1], skyWind[2], skyWind[3],
+                      skyWind[4], skyWind[5], skyWind[6], skyWind[7]);
         g_logger->info(line);
     }
 }
