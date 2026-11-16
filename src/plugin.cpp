@@ -1,5 +1,6 @@
 #include "logger.h"
 #include "camera_hook.h"
+#include "render_fx.h"
 #include "render_probe.h"
 #include "swim_hook.h"
 #include "underwater_fx.h"
@@ -21,7 +22,8 @@ namespace
 Logger g_logger;
 DiveConfig g_config;
 UnderwaterFx::Config g_fxConfig;
-bool g_renderProbe = true;   // research build: water shader step S0
+bool g_renderProbe = false;   // research: render-graph probe (water shader S0)
+RenderFx::Config g_shaderConfig;
 
 std::string trimCopy(std::string value)
 {
@@ -157,6 +159,19 @@ void applyUnderwaterKey(const std::string& key, const std::string& value)
 }
 
 
+void applyShaderKey(const std::string& key, const std::string& value)
+{
+    RenderFx::Config& c = g_shaderConfig;
+    try {
+        if (key == "enabled") c.enabled = parseBool(value);
+        else if (key == "near_plane") c.nearPlane = std::stof(value);
+        else if (key == "max_distance") c.maxDistance = std::stof(value);
+        else if (key == "inscatter_scale") c.inscatterScale = std::stof(value);
+    } catch (const std::exception&) {
+        g_logger.warn("Invalid [Shader] value for '" + key + "': '" + value + "'.");
+    }
+}
+
 void applyIniConfig()
 {
     const std::filesystem::path iniPath = std::filesystem::path("Data") / "SFSE" / "Plugins" / "PlayerDiving.ini";
@@ -186,6 +201,8 @@ void applyIniConfig()
             applyDiveKey(key, value);
         } else if (section == "underwater") {
             applyUnderwaterKey(key, value);
+        } else if (section == "shader") {
+            applyShaderKey(key, value);
         }
     }
 }
@@ -221,6 +238,7 @@ extern "C" __declspec(dllexport) bool SFSEPlugin_Load(const SFSEInterface* sfse)
         }
         CameraHook::install(sfse, g_logger);
         UnderwaterFx::install(sfse, g_logger, g_fxConfig);
+        RenderFx::install(g_logger, g_shaderConfig);
         if (g_renderProbe) {
             RenderProbe::install(g_logger);
         }

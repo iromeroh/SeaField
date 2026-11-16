@@ -42,9 +42,9 @@ struct Config
     bool diagnostics{ true };
     float startDepth{ 0.2f };       // camera metres below the surface before the optics start
     float adaptation{ 0.75f };      // 0 = full brightness loss shows, 1 = only the colour shift
-    float tintAmount{ 0.85f };      // tint blend at total light loss
+    float tintAmount{ 0.5f };       // tint blend at total light loss
     float brightnessFloor{ 0.04f }; // never darker than this (keeps abyssal dives playable)
-    float fadePerSecond{ 2.0f };    // how fast the effect fades in/out when the camera crosses the surface
+    float fadePerSecond{ 1.0f };    // how fast the effect fades in/out when the camera crosses the surface
     std::uint32_t fallbackImod{ 0x00194259 };   // Pitch_Black_Imod, used only without PlayerDiving.esm
     WaterProfile fallback{};        // unknown water forms (Jerlov type II ocean)
     std::vector<WaterProfile> profiles;   // INI overrides

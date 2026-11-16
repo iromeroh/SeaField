@@ -1,5 +1,7 @@
 #include "underwater_fx.h"
 
+#include "render_fx.h"
+
 #include "RE/P/PlayerCharacter.h"
 #include "RE/S/Sky.h"
 #include "RE/T/TESForm.h"
@@ -35,8 +37,6 @@ constexpr std::size_t kScanBytes = 0x800;
 constexpr float kFogSentinel = 0.7654321f;    // Fog.FogScaleValue (tools/build_plugin.py FOG_SENTINEL)
 constexpr float kRaysSentinel = 0.8765432f;   // VolumetricLighting.VolumetricLightingDirectionalLightScale
 // Live test levels (1 = vanilla): F10 cycles distance fog, F11 cycles sun volumetrics (god rays).
-constexpr float kFogLevels[] = { 1.0f, 4.0f, 16.0f, 64.0f, 256.0f };
-constexpr float kRaysLevels[] = { 1.0f, 4.0f, 16.0f, 64.0f };
 
 using Trigger = void* (*)(void* imad, float strength, void* target, void* unk, const void* point, float a6,
                           std::uint32_t a7);
@@ -77,8 +77,7 @@ struct FxState
     std::size_t fadeOffset{ kSchemaFade };
     std::size_t fogOffset{ 0 };    // FloatValue.Value, found by sentinel
     std::size_t raysOffset{ 0 };
-    int fogLevel{ 0 };
-    int raysLevel{ 0 };
+    float inscatterGain{ 1.0f };   // F10 / F11: water colour brightness of the shader, live
     bool resolved{ false };
     void* instance{ nullptr };     // we hold one reference
     float presence{ 0.0f };        // 0..1 fade in/out across the surface
@@ -1057,6 +1056,19 @@ void frame()
 
     const float step = g_config.fadePerSecond * dt;
     g_fx.presence = under ? (std::min)(1.0f, g_fx.presence + step) : (std::max)(0.0f, g_fx.presence - step);
+    {
+        // Water shader: absorption per metre of view distance, and the colour the lost light turns into (the haze
+        // colour lit by what sunlight survives down to the camera).
+        const WaterProfile& wp = g_fx.profile;
+        float inscatter[3];
+        for (int c = 0; c < 3; ++c) {
+            inscatter[c] = wp.hazeColour[c] * std::exp(-wp.kd[c] * (std::max)(0.0f, depth));
+        }
+        for (float& v : inscatter) {
+            v *= g_fx.inscatterGain;
+        }
+        RenderFx::publish(g_fx.presence, wp.kd, inscatter);
+    }
     if (g_fx.presence <= 0.0f && !g_fx.instance) {
         return;   // out of water, nothing alive: two atomic loads per frame
     }
@@ -1087,16 +1099,12 @@ void frame()
         static bool wasA = false, wasB = false;
         const bool a = g_config.experimentKeyA > 0 && (GetAsyncKeyState(g_config.experimentKeyA) & 0x8000) != 0;
         const bool b = g_config.experimentKeyB > 0 && (GetAsyncKeyState(g_config.experimentKeyB) & 0x8000) != 0;
-        if (a && !wasA) {
-            g_fx.fogLevel = (g_fx.fogLevel + 1) % static_cast<int>(std::size(kFogLevels));
-            char line[96];
-            std::snprintf(line, sizeof(line), "[fx] F10 distance fog scale = %.0f", kFogLevels[g_fx.fogLevel]);
-            g_logger->info(line);
-        }
-        if (b && !wasB) {
-            g_fx.raysLevel = (g_fx.raysLevel + 1) % static_cast<int>(std::size(kRaysLevels));
-            char line[96];
-            std::snprintf(line, sizeof(line), "[fx] F11 sun volumetrics scale = %.0f", kRaysLevels[g_fx.raysLevel]);
+        if ((a && !wasA) || (b && !wasB)) {
+            g_fx.inscatterGain *= (a && !wasA) ? 0.5f : 2.0f;
+            char line[160];
+            std::snprintf(line, sizeof(line),
+                          "[fx] water colour brightness x%.4g (make it permanent: [Shader] inscatter_scale = this x the "
+                          "current inscatter_scale)", g_fx.inscatterGain);
             g_logger->info(line);
         }
         wasA = a;
@@ -1114,8 +1122,6 @@ void frame()
     if (g_fx.optics) {
         writeFloats(g_fx.imad, g_fx.tintOffset, o.tint, 4);
         writeFloats(g_fx.imad, g_fx.fadeOffset, o.fade, 4);
-        if (g_fx.fogOffset) writeFloats(g_fx.imad, g_fx.fogOffset, &kFogLevels[g_fx.fogLevel], 1);
-        if (g_fx.raysOffset) writeFloats(g_fx.imad, g_fx.raysOffset, &kRaysLevels[g_fx.raysLevel], 1);
     } else {
         strength = g_fx.presence * (1.0f - o.brightness);   // darkness-only fallback
     }

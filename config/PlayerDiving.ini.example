@@ -38,11 +38,11 @@ start_depth = 0.2
 ; 0 = the full brightness loss shows, 1 = only the colour shift (eye fully adapted)
 adaptation = 0.75
 ; colour tint blend at total light loss
-tint_amount = 0.85
+tint_amount = 0.5
 ; never darker than this (abyssal dives stay playable)
 brightness_floor = 0.04
 ; fade in/out speed when the camera crosses the surface
-fade_per_second = 2.0
+fade_per_second = 1.0
 ; per water form (repeatable), Kd in 1/m for red/green/blue, then optional haze 0-1 and haze colour rgb:
 ; water = <form id hex>, <Kd r>, <Kd g>, <Kd b>, <haze>, <r>, <g>, <b>
 ; built in (Starfield.esm):
@@ -64,3 +64,14 @@ caustics = true
 caustics_height = 5.0
 caustics_spin = 0.08
 caustics_drift = 0.6
+
+[Shader]
+; Underwater view-distance absorption, drawn into the frame before anti-aliasing (D3D12). Each pixel keeps
+; exp(-Kd * distance) of its light per colour channel (Kd from the water profile above); the lost light becomes the
+; water colour (the profile's haze colour, lit by the sunlight that reaches your depth).
+enabled = true
+; brightness of that water colour; F10 halves / F11 doubles it live underwater (logged)
+inscatter_scale = 4.0
+; metres: distance cap (open water, sky) and the camera near plane used to read the depth buffer
+max_distance = 400
+near_plane = 0.1
