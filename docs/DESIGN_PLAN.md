@@ -104,3 +104,27 @@ The floating camera is now its own SFSE plugin, `FreeCameraSFSEPlugin/` (FreeCam
 install/retire). PlayerDiving keeps the third-person underwater camera hook (src/camera_hook.cpp); its dive keys
 stand down while the game's in-free-camera flag (PlayerCamera +0x2E5) is set, so it works with FreeCameraSFSE,
 vanilla tfc, or neither, without knowing about either.
+
+## Next: the water shader (distance absorption and fog), plan 2026-11-16
+
+Why: underwater the scene keeps land visibility and brightness (IMAD fog/volumetric scales and in-memory WATR
+edits did nothing), so water doesn't read as water and the caustics drown in sunlight. Needs a per-pixel pass,
+OBGE-style: colour = scene * exp(-c * d) + L_inf * (1 - exp(-c * d)) per channel, d = view distance from depth.
+
+Injection point: Starfield's renderer is a render graph of named passes (485 classes in CommonLibSF RTTI). Hook
+**before HDRCompositeRenderPass** (vtable ID 483884): scene still linear HDR (physically right for extinction),
+depth available, HUD not drawn yet (UIRenderPass 497421 / Scaleform come later). Alternatives:
+VolumetricLightingApplyRenderPass (484526, where vanilla applies its fog), PostEffectPreUpscaleRenderPass (497507).
+
+Steps:
+- S0 (static RE, no game): decompile HDRCompositeRenderPass's vfuncs to find the execute call, how it gets its
+  ID3D12GraphicsCommandList, how render-graph resource handles map to ID3D12Resource (HDR colour, depth), and where
+  view/projection constants live (reversed-Z? jitter from TAA/DLSS/FSR).
+- S1 (first in-game test): hook the pass, and on underwater frames record our own full-screen draw on its command
+  list: own root signature, PSO and descriptor heap (ScreenSFSE's D3D12 experience). Proof = a visible test tint
+  under the HUD, no flicker, upscalers on and off.
+- S2: the physics: depth -> linear distance, per-water absorption/scattering (reuse the Kd/haze profiles, later
+  calibrated), in-scatter colour lit by the sun at depth (Sky +0x680), smooth fade across the surface.
+- S3: screen-space caustics on the seabed from the reconstructed world position (sun-aligned, animated), possibly
+  replacing the gobo light; light shafts as a cheap radial blur toward the sun's screen position.
+Risks: DLSS/FSR/XeSS change resolutions and jitter; frame generation; render-graph internals unknown until S0.
