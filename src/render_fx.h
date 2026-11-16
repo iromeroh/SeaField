@@ -2,28 +2,47 @@
 
 #include "logger.h"
 
-// Underwater distance absorption drawn into the frame (docs/DESIGN_PLAN.md "water shader", research/FINDINGS.md
-// "Render graph"). Hooks CreationRendererPrivate::TemporalAA_idTech7RenderPass execute; before the original it draws
-// one fullscreen triangle on the engine's own command list into the scene colour (render-graph key 0x1f,
-// R11G11B10F), reading the depth buffer (key 0x29, D32S8):
+// Underwater light drawn into the frame (docs/DESIGN_PLAN.md "water shader", research/FINDINGS.md "Render graph").
+// Hooks CreationRendererPrivate::TemporalAA_idTech7RenderPass execute; before the original it draws one fullscreen
+// triangle on the engine's own command list into the scene colour (render-graph key 0x1f, R11G11B10F), reading the
+// depth buffer (key 0x29, D32S8). Per pixel, along the view ray (world rays from NiCamera::worldToCam):
 //
-//     scene = scene * T + inscatter * (1 - T),   T = exp(-Kd * distance) per colour channel   (dual-source blend)
+//   - absorption:  T = exp(-c * underwater path)                         c = Kd * distance_scale, per channel
+//   - in-scatter:  water colour lit by the sunlight reaching each point of the ray (brighter towards the surface)
+//   - surface from below: Snell's window (sky + sun glint) within 48.6 degrees of straight up, the darker
+//     reflected deep water outside it
+//   - light shafts: the in-scatter modulated by a world-fixed wave-focus pattern, along the refracted sun direction
 //
-// then restores every piece of graphics state it touched (tracked through the command list's vtable), so the
-// engine's state caches stay valid.
+// scene = scene * T + light (dual-source blend). Afterwards every piece of graphics state it touched is restored
+// (tracked through the command list's vtable), so the engine's state caches stay valid.
 namespace RenderFx
 {
 struct Config
 {
     bool enabled{ true };
-    float nearPlane{ 0.1f };      // metres; depth is assumed reverse-Z, viewZ = near / depth (calibration pending)
-    float maxDistance{ 400.0f };  // metres; farther pixels (sky) are treated as this far
-    float inscatterScale{ 4.0f }; // brightness of the water colour that replaces lost light
-    float distanceScale{ 0.5f };  // view-distance absorption = Kd * this (gameplay visibility; 1 = Kd as is)
+    float nearPlane{ 0.1f };          // metres; fallback when the camera's own near plane cannot be read
+    float maxDistance{ 400.0f };      // metres; farther pixels (sky) are treated as this far
+    float inscatterScale{ 4.0f };     // brightness of the water colour that replaces lost light
+    float distanceScale{ 0.5f };      // view-distance absorption = Kd * this (gameplay visibility; 1 = Kd as is)
+    float surfaceBrightness{ 3.0f };  // sky brightness seen through the surface from just below it
+    float surfaceBlend{ 0.85f };      // 0..1: how much of the engine's own underside of the surface we replace
+    float shafts{ 0.8f };             // 0..1: light shaft contrast
+    float shaftScale{ 0.15f };        // pattern frequency (1/m): higher = thinner, more numerous shafts
+    float glint{ 20.0f };             // sun glint brightness through the window
+};
+
+// Main thread, every frame: the water state from UnderwaterFx.
+struct WaterView
+{
+    float strength{ 0.0f };      // 0 = off
+    float kd[3]{};               // diffuse attenuation (1/m)
+    float inscatter[3]{};        // water colour at the camera depth, lit (already scaled by the live gain)
+    float cameraDepth{ 0.0f };   // metres below the surface
+    float toSun[3]{ 0.0f, 0.0f, 1.0f };   // underwater (refracted) direction towards the sun, world, z up
+    float daylight{ 0.0f };      // 0 night .. 1 day
+    float surfaceGain{ 1.0f };   // live multiplier of surface brightness
 };
 
 bool install(Logger& logger, const Config& config);
-
-// Main thread, every frame: the underwater state from UnderwaterFx. strength 0 = off.
-void publish(float strength, const float kd[3], const float inscatter[3]);
+void publish(const WaterView& view);
 }

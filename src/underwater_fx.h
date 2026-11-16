@@ -52,6 +52,8 @@ struct Config
     bool waterProbe{ true };
     int experimentKeyA{ 0x6D };   // Numpad -: shader water colour brightness x0.5 (F10/F11 belong to Star Radio)
     int experimentKeyB{ 0x6B };   // Numpad +: x2
+    int surfaceKeyDown{ 0x6F };   // Numpad /: surface (sky window) brightness x0.5
+    int surfaceKeyUp{ 0x6A };     // Numpad *: x2
     int sunProbeKey{ 0x23 };      // End: log Sky unit vectors (find the sun direction)
     bool causticsEnabled{ true }; // caustic light at the surface along the sun ray while swimming
     float causticsHeight{ 5.0f };  // metres above the actor

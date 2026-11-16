@@ -113,6 +113,8 @@ void applyUnderwaterKey(const std::string& key, const std::string& value)
     else if (key == "caustics_drift") c.causticsDrift = parseFloat(value, c.causticsDrift, 0.0f, 10.0f);
     else if (key == "caustics") c.causticsEnabled = parseBool(value);
     else if (key == "sun_probe_key") c.sunProbeKey = parseKey(value, c.sunProbeKey);
+    else if (key == "surface_down_key") c.surfaceKeyDown = parseKey(value, c.surfaceKeyDown);
+    else if (key == "surface_up_key") c.surfaceKeyUp = parseKey(value, c.surfaceKeyUp);
     else if (key == "experiment_key_b" || key == "brightness_up_key") c.experimentKeyB = parseKey(value, c.experimentKeyB);
     else if (key == "experiment_a" || key == "experiment_b") {
         // "index*scale, index*scale, ..."
@@ -168,6 +170,11 @@ void applyShaderKey(const std::string& key, const std::string& value)
         else if (key == "max_distance") c.maxDistance = std::stof(value);
         else if (key == "inscatter_scale") c.inscatterScale = std::stof(value);
         else if (key == "distance_scale") c.distanceScale = std::stof(value);
+        else if (key == "surface_brightness") c.surfaceBrightness = std::stof(value);
+        else if (key == "surface_blend") c.surfaceBlend = std::stof(value);
+        else if (key == "shafts") c.shafts = std::stof(value);
+        else if (key == "shaft_scale") c.shaftScale = std::stof(value);
+        else if (key == "glint") c.glint = std::stof(value);
     } catch (const std::exception&) {
         g_logger.warn("Invalid [Shader] value for '" + key + "': '" + value + "'.");
     }

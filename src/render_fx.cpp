@@ -1,5 +1,8 @@
 #include "render_fx.h"
 
+#include "RE/N/NiAVObject.h"
+#include "RE/P/PlayerCamera.h"
+
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -23,7 +26,8 @@ constexpr std::uint64_t kTaaVtableId = 497712;   // CreationRendererPrivate::Tem
 constexpr std::size_t kExecuteSlot = 7;
 constexpr int kSceneSlot = 2;
 constexpr int kDepthSlot = 6;
-constexpr UINT kRing = 64;   // descriptor ring (frames in flight x draws per frame, generously)
+constexpr UINT kRing = 64;
+constexpr UINT kNumConstants = 44;   // 11 float4, see the shader cbuffer   // descriptor ring (frames in flight x draws per frame, generously)
 constexpr D3D12_RESOURCE_STATES kSceneState =
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
@@ -34,9 +38,7 @@ RenderFx::Config g_cfg;
 
 struct Shared
 {
-    float strength = 0.0f;
-    float kd[3]{};
-    float inscatter[3]{};
+    RenderFx::WaterView view;
     ULONGLONG tick = 0;
 };
 std::mutex g_paramMutex;
@@ -450,30 +452,298 @@ void restore(GCL* cl, const TrackedState& s)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// The world camera: an NiCamera (vtable ID 498033) found near PlayerCamera::cameraRoot (its children, its parent's
+// children), cached and re-validated by vtable every frame. (Address Library 887308, CommonLib's commented
+// Main::WorldRoot, is a static registration object in 1.16.244, not the scene graph.) NiCamera: world translate
+// +0xB0, worldToCam 4x4 (rows) +0x180, NiFrustum +0x1C0 {left, right, top, bottom, near, far}.
+// Screen x = row0.p / row3.p, y = row1.p / row3.p (+1 top).
+struct CameraData
+{
+    bool ok = false;
+    float r0[4]{}, r1[4]{}, r3[4]{};
+    float pos[3]{};
+    float nearPlane = 0.0f;
+};
+
+bool readFloats(std::uint64_t addr, float* out, int n)
+{
+    __try {
+        for (int i = 0; i < n; ++i) {
+            out[i] = reinterpret_cast<const volatile float*>(addr)[i];
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool inImage(std::uint64_t a)
+{
+    static std::uint64_t base = 0, end = 0;
+    if (!base) {
+        base = reinterpret_cast<std::uint64_t>(GetModuleHandleW(nullptr));
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+        end = base + nt->OptionalHeader.SizeOfImage;
+    }
+    return a >= base && a < end;
+}
+
+// Breadth-first over pointers and small pointer arrays in Ni objects, up to 3 levels, looking for the vtable.
+std::uint64_t searchCamera(std::uint64_t start, std::uint64_t vtable)
+{
+    std::uint64_t level[64]{ start };
+    int count = 1;
+    for (int depth = 0; depth < 3 && count; ++depth) {
+        std::uint64_t next[64]{};
+        int nextCount = 0;
+        for (int n = 0; n < count; ++n) {
+            const std::uint64_t node = level[n];
+            for (std::uint64_t off = 0x38; off < 0x200; off += 8) {
+                const std::uint64_t ptr = q(node + off);
+                if (ptr < 0x10000 || inImage(ptr)) {
+                    continue;
+                }
+                if (q(ptr) == vtable) {
+                    return ptr;
+                }
+                for (int k = 0; k < 16; ++k) {   // as an array of object pointers
+                    const std::uint64_t child = q(ptr + 8ull * k);
+                    if (child < 0x10000 || inImage(child)) {
+                        continue;
+                    }
+                    const std::uint64_t vt = q(child);
+                    if (vt == vtable) {
+                        return child;
+                    }
+                    if (inImage(vt) && nextCount < 64) {
+                        next[nextCount++] = child;
+                    }
+                }
+            }
+        }
+        std::memcpy(level, next, sizeof(next));
+        count = nextCount;
+    }
+    return 0;
+}
+
+CameraData readCamera()
+{
+    static std::uint64_t cameraVtable = 0;
+    static std::uint64_t camera = 0;
+    static ULONGLONG lastSearch = 0;
+    static int searches = 0;
+    CameraData c;
+    if (!cameraVtable) {
+        try {
+            cameraVtable = REL::Relocation<std::uintptr_t>{ REL::ID(498033) }.address();
+        } catch (...) {
+            return c;
+        }
+    }
+    if (!camera || q(camera) != cameraVtable) {
+        camera = 0;
+        const ULONGLONG now = GetTickCount64();
+        if (now - lastSearch < 1000) {
+            return c;
+        }
+        lastSearch = now;
+        auto* player = RE::PlayerCamera::GetSingleton();
+        const std::uint64_t root = player ? reinterpret_cast<std::uint64_t>(player->cameraRoot.get()) : 0;
+        if (root) {
+            camera = searchCamera(root, cameraVtable);
+            if (!camera) {
+                camera = searchCamera(q(root + 0x38), cameraVtable);   // the root's parent
+            }
+        }
+        if (searches++ < 5) {
+            char line[160];
+            std::snprintf(line, sizeof(line), "[shader] camera search from root %llx: %s %llx",
+                          static_cast<unsigned long long>(root), camera ? "found" : "not found",
+                          static_cast<unsigned long long>(camera));
+            g_logger->info(line);
+        }
+        if (!camera) {
+            return c;
+        }
+    }
+    float m[16]{};
+    float fr[6]{};
+    if (!readFloats(camera + 0x180, m, 16) || !readFloats(camera + 0x1C0, fr, 6) || !readFloats(camera + 0xB0, c.pos, 3)) {
+        return c;
+    }
+    std::memcpy(c.r0, m, 16);
+    std::memcpy(c.r1, m + 4, 16);
+    std::memcpy(c.r3, m + 12, 16);
+    const float n3 = std::sqrt(c.r3[0] * c.r3[0] + c.r3[1] * c.r3[1] + c.r3[2] * c.r3[2]);
+    c.ok = std::isfinite(n3) && n3 > 1e-6f;
+    c.nearPlane = (fr[4] > 0.001f && fr[4] < 10.0f && fr[5] > fr[4]) ? fr[4] : 0.0f;
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        char line[400];
+        std::snprintf(line, sizeof(line),
+                      "[shader] camera %llx pos (%.1f %.1f %.1f) frustum l%.4f r%.4f t%.4f b%.4f n%.4f f%.1f | row0 %.3f %.3f %.3f %.3f "
+                      "| row1 %.3f %.3f %.3f %.3f | row3 %.3f %.3f %.3f %.3f",
+                      static_cast<unsigned long long>(camera), c.pos[0], c.pos[1], c.pos[2], fr[0], fr[1], fr[2], fr[3],
+                      fr[4], fr[5], c.r0[0], c.r0[1], c.r0[2], c.r0[3], c.r1[0], c.r1[1], c.r1[2], c.r1[3], c.r3[0],
+                      c.r3[1], c.r3[2], c.r3[3]);
+        g_logger->info(line);
+    }
+    return c;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Our pipeline
 const char kShader[] = R"(
 Texture2D<float> depthTex : register(t0);
 cbuffer Params : register(b0)
 {
-    float4 kdNear;          // xyz Kd (1/m), w near plane (m)
-    float4 inscatterStr;    // xyz in-scattered water colour, w strength 0..1
-    float4 misc;            // x max distance (m)
+    float4 cNear;        // xyz view attenuation c (1/m), w near plane (m)
+    float4 kdStr;        // xyz Kd (1/m, light coming down), w strength 0..1
+    float4 inscDepth;    // xyz water colour at the camera depth, w camera depth below the surface (m)
+    float4 sunDay;       // xyz direction towards the (refracted) sun, w daylight 0..1
+    float4 surfGlint;    // xyz sky colour just below the surface, w glint brightness
+    float4 row0;         // NiCamera worldToCam rows (xyz used)
+    float4 row1;
+    float4 row3;
+    float4 misc;         // x max distance, y time (s), z shafts 0..1, w shaft frequency (1/m)
+    float4 camScreen;    // xy camera world xy (wrapped), z width, w height
+    float4 misc2;        // x surface blend 0..1, y camera ok (0/1)
 };
+
 float4 VS(uint id : SV_VertexID) : SV_Position
 {
     float2 uv = float2((id << 1) & 2, id & 2);
     return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
 }
+
+float hash(float2 p) { return frac(sin(dot(p, float2(127.1, 311.7))) * 43758.5453); }
+float vnoise(float2 p)
+{
+    float2 i = floor(p), f = frac(p);
+    float2 u = f * f * (3 - 2 * f);
+    return lerp(lerp(hash(i), hash(i + float2(1, 0)), u.x), lerp(hash(i + float2(0, 1)), hash(i + float2(1, 1)), u.x), u.y);
+}
+// wave-focused light: thin bright ridges where two drifting noises sum to 1 (mean ~0.2)
+float focus(float2 p, float t)
+{
+    float a = vnoise(p + float2(t * 0.11, t * 0.07));
+    float b = vnoise(p * 1.7 - float2(t * 0.05, t * 0.13));
+    float r = 1 - abs(a + b - 1);
+    return r * r * r * r;
+}
+float waveHeight(float2 p, float t)
+{
+    return vnoise(p * 0.9 + float2(t * 0.35, t * 0.21)) + 0.5 * vnoise(p * 2.3 - float2(t * 0.27, t * 0.4));
+}
+// surface normal (z up) of the animated waves at world xy p
+float3 waveNormal(float2 p, float t, float amp)
+{
+    const float e = 0.05;
+    float h = waveHeight(p, t);
+    float2 g = float2(waveHeight(p + float2(e, 0), t) - h, waveHeight(p + float2(0, e), t) - h) / e;
+    return normalize(float3(-g * amp, 1));
+}
+// per-pixel offset in 0..1 (interleaved gradient noise), so the shaft march bands differ per pixel and TAA smooths them
+float ign(float2 px) { return frac(52.9829189 * frac(dot(px, float2(0.06711056, 0.00583715)))); }
+
 struct PSOut { float4 add : SV_Target0; float4 transmit : SV_Target1; };
+
 PSOut PS(float4 pos : SV_Position)
 {
-    float raw = depthTex.Load(int3(pos.xy, 0));
-    float dist = raw > 0 ? min(kdNear.w / raw, misc.x) : misc.x;   // reverse-Z: viewZ = near / depth
-    float3 t = exp(-kdNear.xyz * dist);
-    t = lerp(1.0.xxx, t, inscatterStr.w);
     PSOut o;
-    o.add = float4(inscatterStr.xyz * (1 - t), 0);
-    o.transmit = float4(t, 1);
+    float raw = depthTex.Load(int3(pos.xy, 0));
+    float viewZ = raw > 0 ? cNear.w / raw : 1e9;
+    float3 c = cNear.xyz;
+    float strength = kdStr.w;
+
+    if (misc2.y < 0.5)   // no camera: distance fade only (view depth as distance)
+    {
+        float dist = min(viewZ, misc.x);
+        float3 t = lerp(1.0.xxx, exp(-c * dist), strength);
+        o.add = float4(inscDepth.xyz * (1 - t), 0);
+        o.transmit = float4(t, 1);
+        return o;
+    }
+
+    // world ray of this pixel
+    float2 ndc = float2(pos.x / camScreen.z * 2 - 1, 1 - pos.y / camScreen.w * 2);
+    float3 a = row0.xyz - ndc.x * row3.xyz;
+    float3 b = row1.xyz - ndc.y * row3.xyz;
+    float3 d = normalize(cross(a, b));
+    float3 fwd = normalize(row3.xyz);
+    if (dot(d, fwd) < 0) d = -d;
+    float dist = min(viewZ / max(dot(d, fwd), 1e-3), misc.x);
+
+    float h0 = inscDepth.w;                                   // camera depth below the surface
+    float tSurf = d.z > 1e-4 ? h0 / d.z : 1e9;                // ray length to the surface
+    bool beyondSurface = tSurf < dist + 0.3;                  // the pixel is the surface or something above it
+    float path = min(dist, tSurf);                            // the underwater part of the ray
+    float3 t = exp(-c * path);
+
+    // in-scatter along the ray: each point is lit by the sun light reaching its depth h0 - s*d.z:
+    //   L = insc * c / k * (1 - exp(-k * path)),  k = c - Kd * d.z   (insc = level at the camera depth)
+    float3 kd = kdStr.xyz;
+    float3 k = c - kd * d.z;
+    float3 ek = exp(-k * path);
+    float3 scatter = abs(k) > 1e-4 ? c / k * (1 - ek) : c * path;
+    float3 insc = inscDepth.xyz * scatter;
+
+    // light shafts: sunlight focused by the waves into beams along the refracted sun direction. March the ray and
+    // sample the focus pattern where each point's sun ray crossed the surface; nearby points weigh most.
+    float3 sun = sunDay.xyz;
+    float3 shaftLight = 0;
+    if (misc.z > 0 && sunDay.w > 0 && sun.z > 0.05)
+    {
+        float span = min(path, 30.0);
+        float jitter = ign(pos.xy);
+        float acc = 0, wsum = 0;
+        [loop] for (int i = 0; i < 16; ++i)
+        {
+            float s = (i + jitter) / 16 * span;
+            float3 p = d * s;                                       // relative to the camera
+            float depthP = max(h0 - p.z, 0);
+            float2 entry = camScreen.xy + p.xy + sun.xy * (depthP / sun.z);
+            float w = exp(-dot(c, 0.333.xxx) * s);                  // fades with distance from the eye
+            float sharp = 1 / (1 + depthP * 0.05);                  // beams blur out with depth
+            float f = focus(entry * misc.w, misc.y);
+            acc += (f - 0.2) * sharp * exp(-dot(kd, 0.333.xxx) * depthP) * w;
+            wsum += w;
+        }
+        float beams = wsum > 0 ? acc / wsum : 0;
+        float toward = 0.4 + 0.6 * pow(saturate(dot(d, sun)), 2);  // forward scattering: brightest looking sunward
+        shaftLight = inscDepth.xyz * beams * toward * misc.z * sunDay.w * 6.0 * (1 - exp(-dot(c, 0.333.xxx) * span));
+    }
+
+    float3 add = max(insc + shaftLight, 0);
+    float3 mult = t;
+    if (beyondSurface)
+    {
+        // the surface from below: animated waves tilt it; within the critical angle (48.6 degrees from the local
+        // normal) it shows the sky (Snell's window), brightest at the rim; outside, the deep water mirrored
+        float2 hit = camScreen.xy + d.xy * tSurf;
+        float3 n = waveNormal(hit, misc.y, 0.35);
+        float cosN = dot(d, n);
+        float win = smoothstep(0.645, 0.675, cosN);
+        float rim = exp(-pow((cosN - 0.665) / 0.02, 2)) * 0.6;
+        float3 sunW = normalize(sun + (n - float3(0, 0, 1)) * 0.75);   // the sun as seen through the tilted patch
+        float sd = saturate(dot(d, sunW));
+        float glint = (pow(sd, 900) + 0.08 * pow(sd, 40)) * surfGlint.w * sunDay.w * win;
+        float sparkle = focus(hit * 1.3, misc.y * 1.5) * 0.8;         // wave-focused bright filaments
+        float3 sky = surfGlint.xyz * (1 + rim + sparkle);
+        float3 mirror = inscDepth.xyz * (0.45 + 0.4 * sparkle);
+        float3 surf = lerp(mirror, sky, win) + glint;
+        float blend = misc2.x;
+        add += surf * t * blend;
+        mult = t * (1 - blend);
+    }
+
+    mult = lerp(1.0.xxx, mult, strength);
+    add *= strength;
+    o.add = float4(add, 0);
+    o.transmit = float4(mult, 1);
     return o;
 }
 )";
@@ -524,7 +794,7 @@ bool createPipeline(GCL* cl)
     D3D12_DESCRIPTOR_RANGE range{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0 };
     D3D12_ROOT_PARAMETER params[2]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[0].Constants = { 0, 0, 12 };
+    params[0].Constants = { 0, 0, kNumConstants };
     params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[1].DescriptorTable = { 1, &range };
@@ -645,7 +915,8 @@ void drawWater(void* ctx, void* res)
     if (!cl || !patchCommandList(reinterpret_cast<std::uint64_t>(cl))) {
         return;
     }
-    if (p.strength <= 0.0f || GetTickCount64() - p.tick > 500) {
+    const RenderFx::WaterView& v = p.view;
+    if (v.strength <= 0.0f || GetTickCount64() - p.tick > 500) {
         return;
     }
     TrackedState* state = findState(cl);
@@ -701,11 +972,25 @@ void drawWater(void* ctx, void* res)
     rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
     g_gpu.device->CreateRenderTargetView(scene, &rv, rtv);
 
-    const float constants[12] = {
-        p.kd[0] * g_cfg.distanceScale, p.kd[1] * g_cfg.distanceScale, p.kd[2] * g_cfg.distanceScale, g_cfg.nearPlane,
-        p.inscatter[0] * g_cfg.inscatterScale, p.inscatter[1] * g_cfg.inscatterScale,
-        p.inscatter[2] * g_cfg.inscatterScale, (std::min)(1.0f, p.strength),
-        g_cfg.maxDistance, 0.0f, 0.0f, 0.0f,
+    const CameraData cam = readCamera();
+    const float nearPlane = cam.nearPlane > 0.0f ? cam.nearPlane : g_cfg.nearPlane;
+    const float ds = g_cfg.distanceScale;
+    const float gain = g_cfg.inscatterScale;
+    const float sky = g_cfg.surfaceBrightness * v.surfaceGain * v.daylight;
+    const float seconds = static_cast<float>(GetTickCount64() % 3600000ull) / 1000.0f;
+    const float constants[kNumConstants] = {
+        v.kd[0] * ds, v.kd[1] * ds, v.kd[2] * ds, nearPlane,
+        v.kd[0], v.kd[1], v.kd[2], (std::min)(1.0f, v.strength),
+        v.inscatter[0] * gain, v.inscatter[1] * gain, v.inscatter[2] * gain, (std::max)(0.0f, v.cameraDepth),
+        v.toSun[0], v.toSun[1], v.toSun[2], v.daylight,
+        0.55f * sky, 0.78f * sky, 1.0f * sky, g_cfg.glint * v.surfaceGain,
+        cam.r0[0], cam.r0[1], cam.r0[2], cam.r0[3],
+        cam.r1[0], cam.r1[1], cam.r1[2], cam.r1[3],
+        cam.r3[0], cam.r3[1], cam.r3[2], cam.r3[3],
+        g_cfg.maxDistance, seconds, g_cfg.shafts, g_cfg.shaftScale,
+        std::fmod(cam.pos[0], 1000.0f), std::fmod(cam.pos[1], 1000.0f), static_cast<float>(sd.Width),
+        static_cast<float>(sd.Height),
+        g_cfg.surfaceBlend, cam.ok ? 1.0f : 0.0f, 0.0f, 0.0f,
     };
     const D3D12_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(sd.Width), static_cast<float>(sd.Height), 0.0f, 1.0f };
     const D3D12_RECT sc{ 0, 0, static_cast<LONG>(sd.Width), static_cast<LONG>(sd.Height) };
@@ -715,7 +1000,7 @@ void drawWater(void* ctx, void* res)
     cl->SetDescriptorHeaps(1, &g_gpu.srvHeap);
     cl->SetPipelineState(g_gpu.pso);
     cl->SetGraphicsRootSignature(g_gpu.root);
-    cl->SetGraphicsRoot32BitConstants(0, 12, constants, 0);
+    cl->SetGraphicsRoot32BitConstants(0, kNumConstants, constants, 0);
     cl->SetGraphicsRootDescriptorTable(1, srvGpu);
     cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     cl->RSSetViewports(1, &vp);
@@ -730,9 +1015,12 @@ void drawWater(void* ctx, void* res)
     const ULONGLONG now = GetTickCount64();
     if (now - lastLog > 5000) {
         lastLog = now;
-        char line[200];
-        std::snprintf(line, sizeof(line), "[shader] drawing: Kd=(%.3f,%.3f,%.3f) inscatter=(%.3f,%.3f,%.3f) strength=%.2f",
-                      p.kd[0], p.kd[1], p.kd[2], constants[4], constants[5], constants[6], constants[7]);
+        char line[300];
+        std::snprintf(line, sizeof(line),
+                      "[shader] drawing: depth %.1f m, insc (%.3f %.3f %.3f), sun (%.2f %.2f %.2f) day %.2f sky %.2f "
+                      "near %.4f camera %s",
+                      v.cameraDepth, constants[8], constants[9], constants[10], v.toSun[0], v.toSun[1], v.toSun[2],
+                      v.daylight, sky, nearPlane, cam.ok ? "ok" : "missing");
         g_logger->info(line);
     }
 }
@@ -770,13 +1058,9 @@ bool RenderFx::install(Logger& logger, const Config& config)
     return true;
 }
 
-void RenderFx::publish(float strength, const float kd[3], const float inscatter[3])
+void RenderFx::publish(const WaterView& view)
 {
     std::lock_guard lock(g_paramMutex);
-    g_params.strength = strength;
-    for (int i = 0; i < 3; ++i) {
-        g_params.kd[i] = kd[i];
-        g_params.inscatter[i] = inscatter[i];
-    }
+    g_params.view = view;
     g_params.tick = GetTickCount64();
 }

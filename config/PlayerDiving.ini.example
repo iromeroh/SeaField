@@ -84,6 +84,10 @@ caustics_drift = 0.6
 ; into inscatter_scale to keep it. A letter or a virtual-key code (0x6D = Numpad -, 0x6B = Numpad +, 0 = off).
 brightness_down_key = 0x6D
 brightness_up_key = 0x6B
+; halve / double the [Shader] surface brightness (the sky seen through the surface) the same way
+; (0x6F = Numpad /, 0x6A = Numpad *)
+surface_down_key = 0x6F
+surface_up_key = 0x6A
 
 [Shader]
 ; Distance fade drawn into the 3D scene: the farther a pixel is from your eyes underwater, the more its colours
@@ -97,5 +101,18 @@ inscatter_scale = 4.0
 distance_scale = 0.5
 ; metres: the farthest distance considered (open water and the sky beyond count as this far)
 max_distance = 400
-; technical: the camera's near plane in metres, used to read distances from the depth buffer. Leave as is
+; --- the surface seen from below ---
+; how bright the sky looks through the surface from just below it (dims with depth and at night).
+; Numpad / and * underwater try values live
+surface_brightness = 3.0
+; 0..1: how much of the game's own (dark) underside of the surface is replaced by ours
+surface_blend = 0.85
+; brightness of the sun's glare through the surface
+glint = 20
+; --- light shafts (sunlight focused by the waves, daytime only) ---
+; 0..1: how strong the shafts are (0 = off)
+shafts = 0.8
+; pattern size: higher = thinner, more numerous shafts (per metre)
+shaft_scale = 0.15
+; technical: fallback for the camera's near plane in metres (normally read from the game). Leave as is
 near_plane = 0.1

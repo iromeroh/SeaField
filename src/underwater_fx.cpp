@@ -76,6 +76,7 @@ struct FxState
     std::size_t fadeOffset{ kSchemaFade };
     std::size_t fogOffset{ 0 };    // FloatValue.Value, found by sentinel
     std::size_t raysOffset{ 0 };
+    float surfaceGain{ 1.0f };     // Numpad / and *: surface (sky window) brightness, live
     float inscatterGain{ 1.0f };   // Numpad - / +: water colour brightness of the shader, live
     bool resolved{ false };
     void* instance{ nullptr };     // we hold one reference
@@ -1037,6 +1038,78 @@ bool resolveImod()
     return g_fx.imad != nullptr;
 }
 
+// 0..1 from the in-game hour (Sky +0x680 may be the moon's light at night, so the sun direction alone is not enough).
+float hourDaylight(float* hourOut)
+{
+    static RE::TESForm* gameHour = nullptr;
+    static bool looked = false;
+    if (!looked) {
+        looked = true;
+        gameHour = RE::TESForm::LookupByID(0x38);   // GameHour (editor-ID lookup fails for globals)
+        float raw[4]{};
+        if (gameHour) copyFloats(raw, reinterpret_cast<const float*>(reinterpret_cast<const std::uint8_t*>(gameHour) + 0x38), 4);
+        char line[160];
+        std::snprintf(line, sizeof(line), "[fx] GameHour form %p, floats at +0x38: %.3f %.3f %.3f %.3f",
+                      static_cast<void*>(gameHour), raw[0], raw[1], raw[2], raw[3]);
+        g_logger->info(line);
+    }
+    float h = -1.0f;
+    if (gameHour) {
+        copyFloats(&h, reinterpret_cast<const float*>(reinterpret_cast<const std::uint8_t*>(gameHour) + 0x40), 1);
+    }
+    if (hourOut) *hourOut = h;
+    if (!(h >= 0.0f && h <= 24.0f)) return 1.0f;   // unknown: trust the sun direction
+    const auto smooth = [](float e0, float e1, float x) {
+        const float t = (std::min)(1.0f, (std::max)(0.0f, (x - e0) / (e1 - e0)));
+        return t * t * (3.0f - 2.0f * t);
+    };
+    return smooth(5.0f, 7.0f, h) * (1.0f - smooth(18.0f, 20.0f, h));
+}
+
+// Water shader state for the render thread (render_fx.h).
+void publishWaterView(float depth)
+{
+    const WaterProfile& wp = g_fx.profile;
+    RenderFx::WaterView v;
+    v.strength = g_fx.presence;
+    v.cameraDepth = (std::max)(0.0f, depth);
+
+    float L[3];
+    float hour = -1.0f;
+    const float byHour = hourDaylight(&hour);
+    const bool haveSun = readSun(L) && L[2] < 0.0f;   // light travelling down
+    const float elevation = haveSun ? -L[2] : 0.0f;
+    v.daylight = byHour * (std::min)(1.0f, (std::max)(0.0f, (elevation - 0.02f) / 0.2f));
+    if (haveSun) {
+        // refract the sunlight into the water (n = 1 / 1.333), then point back towards the sun
+        const float n = 1.0f / 1.333f, cosi = -L[2];
+        const float k = 1.0f - n * n * (1.0f - cosi * cosi);
+        const float cost = std::sqrt((std::max)(0.0f, k));
+        const float t[3] = { n * L[0], n * L[1], n * L[2] + (n * cosi - cost) };
+        const float len = std::sqrt(t[0] * t[0] + t[1] * t[1] + t[2] * t[2]);
+        for (int c = 0; c < 3; ++c) v.toSun[c] = -t[c] / len;
+    }
+
+    // the water colour: the haze colour lit by the light that reaches the camera depth (moonlight floor at night)
+    const float light = 0.04f + 0.96f * v.daylight;
+    for (int c = 0; c < 3; ++c) {
+        v.kd[c] = wp.kd[c];
+        v.inscatter[c] = wp.hazeColour[c] * std::exp(-wp.kd[c] * v.cameraDepth) * g_fx.inscatterGain * light;
+    }
+    v.surfaceGain = g_fx.surfaceGain;
+    RenderFx::publish(v);
+
+    static ULONGLONG lastLog = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (g_config.diagnostics && v.strength > 0.0f && now - lastLog > 5000) {
+        lastLog = now;
+        char line[200];
+        std::snprintf(line, sizeof(line), "[fx] shader view: hour %.2f daylight %.2f (hour %.2f, sun elevation %.2f)",
+                      hour, v.daylight, byHour, elevation);
+        g_logger->info(line);
+    }
+}
+
 void frame()
 {
     const ULONGLONG now = GetTickCount64();
@@ -1055,19 +1128,7 @@ void frame()
 
     const float step = g_config.fadePerSecond * dt;
     g_fx.presence = under ? (std::min)(1.0f, g_fx.presence + step) : (std::max)(0.0f, g_fx.presence - step);
-    {
-        // Water shader: absorption per metre of view distance, and the colour the lost light turns into (the haze
-        // colour lit by what sunlight survives down to the camera).
-        const WaterProfile& wp = g_fx.profile;
-        float inscatter[3];
-        for (int c = 0; c < 3; ++c) {
-            inscatter[c] = wp.hazeColour[c] * std::exp(-wp.kd[c] * (std::max)(0.0f, depth));
-        }
-        for (float& v : inscatter) {
-            v *= g_fx.inscatterGain;
-        }
-        RenderFx::publish(g_fx.presence, wp.kd, inscatter);
-    }
+    publishWaterView(depth);
     if (g_fx.presence <= 0.0f && !g_fx.instance) {
         return;   // out of water, nothing alive: two atomic loads per frame
     }
@@ -1106,6 +1167,19 @@ void frame()
                           "current inscatter_scale)", g_fx.inscatterGain);
             g_logger->info(line);
         }
+        static bool wasC = false, wasD = false;
+        const bool cK = g_config.surfaceKeyDown > 0 && (GetAsyncKeyState(g_config.surfaceKeyDown) & 0x8000) != 0;
+        const bool dK = g_config.surfaceKeyUp > 0 && (GetAsyncKeyState(g_config.surfaceKeyUp) & 0x8000) != 0;
+        if ((cK && !wasC) || (dK && !wasD)) {
+            g_fx.surfaceGain *= (cK && !wasC) ? 0.5f : 2.0f;
+            char line[160];
+            std::snprintf(line, sizeof(line),
+                          "[fx] surface brightness x%.4g (make it permanent: [Shader] surface_brightness = this x the "
+                          "current surface_brightness)", g_fx.surfaceGain);
+            g_logger->info(line);
+        }
+        wasC = cK;
+        wasD = dK;
         wasA = a;
         wasB = b;
     }
