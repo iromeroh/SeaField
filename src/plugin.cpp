@@ -1,5 +1,6 @@
 #include "logger.h"
 #include "camera_hook.h"
+#include "render_probe.h"
 #include "swim_hook.h"
 #include "underwater_fx.h"
 
@@ -20,6 +21,7 @@ namespace
 Logger g_logger;
 DiveConfig g_config;
 UnderwaterFx::Config g_fxConfig;
+bool g_renderProbe = true;   // research build: water shader step S0
 
 std::string trimCopy(std::string value)
 {
@@ -178,6 +180,8 @@ void applyIniConfig()
         if (const auto sc = value.find(';'); sc != std::string::npos) value = trimCopy(value.substr(0, sc));
         if (key == "loglevel" && !value.empty()) {
             if (!g_logger.setLevelFromString(value)) g_logger.warn("Invalid log level '" + value + "'.");
+        } else if (key == "render_probe" && !value.empty()) {
+            g_renderProbe = parseBool(value);
         } else if (section == "dive") {
             applyDiveKey(key, value);
         } else if (section == "underwater") {
@@ -217,6 +221,9 @@ extern "C" __declspec(dllexport) bool SFSEPlugin_Load(const SFSEInterface* sfse)
         }
         CameraHook::install(sfse, g_logger);
         UnderwaterFx::install(sfse, g_logger, g_fxConfig);
+        if (g_renderProbe) {
+            RenderProbe::install(g_logger);
+        }
         // Temp effects (the caustics art) die with the old world on a load: reset so they re-attach on the next swim.
         if (auto* messaging = static_cast<SFSEMessagingInterface*>(sfse->QueryInterface(kInterface_Messaging))) {
             messaging->RegisterListener(sfse->GetPluginHandle(), "SFSE", [](SFSEMessagingInterface::Message* msg) {

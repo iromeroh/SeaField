@@ -189,3 +189,24 @@ VolumetricLightingDirectionalLightScale (x1..64) underwater: no visible change (
 - ToggleFreeCameraMode(camera, state, freezeTime) decompiled: entering = SetCameraState(state) and +0x2E5 = 1;
   **state 0x18 = leave** (+0x2E5 = 0, FUN_140C5EFA0 restores the previous camera); any other state while free
   re-enters free camera. freezeTime sets Main+0x2B. Floating camera position + angles CONFIRMED in game 2026-11-16.
+
+## Render graph (water shader S0, 2026-11-16, probe src/render_probe.cpp)
+
+Starfield 1.16.244, 2560x1600, no upscaler (TAA), DLSS Streamline loaded (command lists are sl.interposer proxies).
+- Every `CreationRendererPrivate::*RenderPass` vtable slot 7 = execute(pass, ctx, res). ctx+0x138 -> +0x120 = command
+  context; its +0x60 = the ID3D12GraphicsCommandList (Streamline proxy, vtable sl.interposer.dll+0x57cc8).
+- res[0] -> small vector of 0x20-byte resource handles (int at +8 >= 0: heap pointer at +0x10, else inline at +0x10);
+  res[1] = frame registry: u32 count +8, array +0x10 stride 0xd8, key u64 +0xb8 / u32 +0xc0, object +0xc8.
+  Object +0x14 width, +0x18 height; ID3D12Resource = *(*(object + 0x58) + 0x38). Debug names are empty.
+- HDRComposite (vtable ID 483884) = fullscreen triangle DrawInstanced(3,1,0,0): reads 6e (post-TAA HDR, R11G11B10F),
+  bc (R8), b9 (bloom 640x400 mips 5), 143 (16^3 LUT), writes 142 (R8G8B8A8). It does not read depth.
+- Data flow (keys stable across frames): DepthPrepass writes depth **29** (R32G8X24 = D32S8) -> lighting ->
+  DeferredComposite -> VolumetricLightingApply -> water/OIT/distortion write scene **1f** (R11G11B10F) ->
+  DepthOfFieldComposite (reads 6e, UAV-writes 1f) -> **TemporalAA_idTech7** (497712, compute: reads 1f + depth 29,
+  writes 6e) -> MotionBlur -> HDRComposite.
+- Barriers are all issued by the graph between passes (never inside execute). At TemporalAA execute: 1f = 0xC0,
+  depth 29 = 0xC0 (subresources 0 and 1), 6e = 0x8 (UAV).
+- Descriptor heaps: one global shader-visible pair, CBV_SRV_UAV 98304 + sampler 1152 (two copies alternate), set at
+  command-list start, outside passes.
+- Water shader injection point chosen: TemporalAA_idTech7 execute, before the original (scene final in linear HDR,
+  depth valid, TAA smooths us). With an upscaler the equivalent is DLSS/FSR2/XeSS ProduceInputs (not yet probed).

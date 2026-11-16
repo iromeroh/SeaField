@@ -33,6 +33,7 @@ set(PLUGIN_SOURCES
     src/logger.cpp
     src/plugin.cpp
     src/swim_hook.cpp
+    src/render_probe.cpp
     src/underwater_fx.cpp
 )
 
@@ -61,6 +62,7 @@ target_link_libraries(PlayerDiving PRIVATE
     d3d11
     d3dcompiler
     dbghelp
+    dxguid
     dxgi
     ole32
     shell32

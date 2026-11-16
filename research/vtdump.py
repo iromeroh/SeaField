@@ -17,4 +17,4 @@ for i in range(n):
     b, e = extent(f)
     print(f'{i:2d} {hex(f)} size {e - b:#x}')
     with open(os.path.join(out, f'vf{i:02d}_{f:x}.txt'), 'w') as fh:
-        subprocess.run([sys.executable, 'disasm_range.py', sys.argv[1], hex(f), hex(e)], stdout=fh)
+        subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'disasm_range.py'), sys.argv[1], hex(f), hex(e)], stdout=fh)
