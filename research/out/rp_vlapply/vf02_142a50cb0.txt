@@ -1,0 +1,44 @@
+; function 0x142a50cb0..0x142a50d5a
+142a50cb0: mov qword ptr [rsp + 8], rbx
+142a50cb5: push rdi
+142a50cb6: sub rsp, 0x20
+142a50cba: mov rdi, rcx
+142a50cbd: mov rbx, rdx
+142a50cc0: mov rcx, rdx
+142a50cc3: call 0x142a7d600
+142a50cc8: cmp byte ptr [rip + 0x342588d], 0
+142a50ccf: jne 0x142a50cf7
+142a50cd1: cmp byte ptr [rdi + 0xd3], 0
+142a50cd8: je 0x142a50d4f
+142a50cda: cmp byte ptr [rip + 0x354f097], 0
+142a50ce1: je 0x142a50d4f
+142a50ce3: mov rax, qword ptr [rip + 0x37a9f46]
+142a50cea: mov rcx, qword ptr [rax + 0x30]
+142a50cee: cmp dword ptr [rcx + 0x15c], 0
+142a50cf5: je 0x142a50d4f
+142a50cf7: mov rcx, rbx
+142a50cfa: call 0x142a7d600
+142a50cff: xor r9d, r9d
+142a50d02: lea rdx, [rip + 0x2487a47]   ; [0x144ed8750] f=1.04967e+12 q=5365745368616469
+142a50d09: mov rcx, rax
+142a50d0c: mov rdi, rax
+142a50d0f: mov rbx, qword ptr [rax + 0x30]
+142a50d13: lea r8d, [r9 + 0x14]
+142a50d17: call 0x142ae9b00
+142a50d1c: cmp dword ptr [rbx + 0x15c], 0
+142a50d23: je 0x142a50d4f
+142a50d25: mov rcx, qword ptr [rdi + 0x60]
+142a50d29: lea r8, [rsp + 0x40]
+142a50d2e: xor eax, eax
+142a50d30: xor edx, edx
+142a50d32: mov qword ptr [rsp + 0x40], rax
+142a50d37: mov rax, qword ptr [rcx]
+142a50d3a: call qword ptr [rax + 0x268]
+142a50d40: mov rcx, qword ptr [rdi + 0x60]
+142a50d44: xor edx, edx
+142a50d46: mov rax, qword ptr [rcx]
+142a50d49: call qword ptr [rax + 0x270]
+142a50d4f: mov rbx, qword ptr [rsp + 0x30]
+142a50d54: add rsp, 0x20
+142a50d58: pop rdi
+142a50d59: ret 

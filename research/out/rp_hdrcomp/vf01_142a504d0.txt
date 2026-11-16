@@ -1,0 +1,16 @@
+; function 0x142a504d0..0x142a504fb
+142a504d0: mov r11, rsp
+142a504d3: mov qword ptr [r11 + 0x18], r8
+142a504d7: mov qword ptr [r11 + 0x10], rdx
+142a504db: mov qword ptr [r11 + 8], rcx
+142a504df: push rbp
+142a504e0: push rbx
+142a504e1: push rsi
+142a504e2: push rdi
+142a504e3: push r13
+142a504e5: push r14
+142a504e7: push r15
+142a504e9: lea rbp, [rsp - 0x50]
+142a504ee: sub rsp, 0x150
+142a504f5: mov eax, dword ptr [rcx + 0x18]
+142a504f8: xor r13d, r13d

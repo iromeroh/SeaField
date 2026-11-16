@@ -69,16 +69,6 @@ brightness_floor = 0.04
 ; Example, a clearer OceanDark:
 ; water = 560D0, 0.30, 0.08, 0.07, 0.10, 0.02, 0.10, 0.20
 
-; --- caustics: rippling sunlight on you and the nearby seabed while you swim (off at night) ---
-; true / false
-caustics = true
-; metres above you where the light sits (higher = softer, wider, dimmer)
-caustics_height = 5.0
-; how fast the pattern turns (radians per second; 0 = still)
-caustics_spin = 0.08
-; metres: how far the pattern wanders back and forth (0 = fixed over you)
-caustics_drift = 0.6
-
 ; --- live tuning keys (underwater only) ---
 ; halve / double the [Shader] water colour brightness for this session; the value is written to the log, copy it
 ; into inscatter_scale to keep it. A letter or a virtual-key code (0x6D = Numpad -, 0x6B = Numpad +, 0 = off).

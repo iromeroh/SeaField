@@ -108,10 +108,6 @@ void applyUnderwaterKey(const std::string& key, const std::string& value)
     else if (key == "fade_per_second") c.fadePerSecond = parseFloat(value, c.fadePerSecond, 0.05f, 20.0f);
     else if (key == "water_probe") c.waterProbe = parseBool(value);
     else if (key == "experiment_key_a" || key == "brightness_down_key") c.experimentKeyA = parseKey(value, c.experimentKeyA);
-    else if (key == "caustics_height") c.causticsHeight = parseFloat(value, c.causticsHeight, 0.5f, 50.0f);
-    else if (key == "caustics_spin") c.causticsSpin = parseFloat(value, c.causticsSpin, -5.0f, 5.0f);
-    else if (key == "caustics_drift") c.causticsDrift = parseFloat(value, c.causticsDrift, 0.0f, 10.0f);
-    else if (key == "caustics") c.causticsEnabled = parseBool(value);
     else if (key == "sun_probe_key") c.sunProbeKey = parseKey(value, c.sunProbeKey);
     else if (key == "surface_down_key") c.surfaceKeyDown = parseKey(value, c.surfaceKeyDown);
     else if (key == "surface_up_key") c.surfaceKeyUp = parseKey(value, c.surfaceKeyUp);
@@ -254,7 +250,7 @@ extern "C" __declspec(dllexport) bool SFSEPlugin_Load(const SFSEInterface* sfse)
         if (g_renderProbe) {
             RenderProbe::install(g_logger);
         }
-        // Temp effects (the caustics art) die with the old world on a load: reset so they re-attach on the next swim.
+        // Reset per-session state on loads (PD_HelmetAir is re-checked on the next swim).
         if (auto* messaging = static_cast<SFSEMessagingInterface*>(sfse->QueryInterface(kInterface_Messaging))) {
             messaging->RegisterListener(sfse->GetPluginHandle(), "SFSE", [](SFSEMessagingInterface::Message* msg) {
                 if (msg && (msg->type == SFSEMessagingInterface::kMessage_PreLoadGame ||

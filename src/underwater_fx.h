@@ -55,10 +55,6 @@ struct Config
     int surfaceKeyDown{ 0x6F };   // Numpad /: surface (sky window) brightness x0.5
     int surfaceKeyUp{ 0x6A };     // Numpad *: x2
     int sunProbeKey{ 0x23 };      // End: log Sky unit vectors (find the sun direction)
-    bool causticsEnabled{ true }; // caustic light at the surface along the sun ray while swimming
-    float causticsHeight{ 5.0f };  // metres above the actor
-    float causticsSpin{ 0.08f };   // radians per second around the light axis
-    float causticsDrift{ 0.6f };   // metres, radius of the slow drift circle
     std::vector<Experiment> experiments[2]{
         // in-memory indices (the loaded block is reordered vs. the DNAM file): 34-36 = file 4-6 per-channel triple
         { { 0, 0.15f }, { 34, 0.15f }, { 35, 0.15f }, { 36, 0.15f } },
@@ -71,7 +67,7 @@ bool install(const SFSEInterface* sfse, Logger& logger, const Config& config);
 // From the swim step (physics thread): the water surface height (world z).
 void reportWaterSurface(float waterZ);
 
-// SFSE load messages: temp effects (caustics) are gone after a load; re-attach on the next swim.
+// SFSE load messages: reset per-session state (PD_HelmetAir is re-checked on the next swim).
 void onGameLoad();
 
 // From the swim step (physics thread): metres the camera is below the water surface (negative = above).

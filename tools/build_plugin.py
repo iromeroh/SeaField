@@ -46,77 +46,20 @@ DIFF = {
 }
 
 
-# --- caustics: LIGH (gobo) <- ADDN (addon index) <- ARTO (NIF with BSValueNode AddOnNode<index>) <- MGEF <- SPEL ---
-# The DLL adds PD_CausticsAbility to the player (engine Actor::AddSpell, Address Library ID 101874); the effect's
-# hit art attaches causticsaddon.nif, whose addon node makes the engine spawn PD_CausticsLight.
-ADDON_INDEX = 9101                                  # = build_assets.ADDON_INDEX
-CAUSTIC_TEXTURE = 'Data\\Textures\\PlayerDiving\\Caustics_color.dds'
-CAUSTIC_NIF = 'PlayerDiving\\CausticsAddOn.nif'      # under Meshes\
-LIGHT_RADIUS, LIGHT_FALLOFF, LIGHT_CONE, LIGHT_BOOST = 20.0, 1.0, 120.0, 20.0   # vanilla: 8, 2, 150, 0
-SRC_LIGHT = 0x472D4       # LGT_Interior_Spot_NS_Gobo_Grid_Cool_002_8k (no-shadow gobo spot)
-SRC_ADDON = 0x16A7F       # LightNodeHeadLamp
-SRC_EFFECT = 0x16A7C      # abVFX_SpaceShipNPCGravJump (ability whose job is showing hit art, DATA+36)
-SRC_SPELL = 0x1D5CF7      # ENV_DMG_Water_Ability_Cold (ability SPEL layout)
-
-
 def vanilla(master, sig, form_id):
     return next(r for r in master.records(sig) if r.form_id & 0xFFFFFF == form_id)
 
-
 def fields_except(record, drop):
     return [Subrecord(f.signature, f.data) for f in record.fields if f.signature not in drop]
-
 
 def u32(v):
     return struct.pack('<I', v)
 
 
-def add_caustics(tx, master):
-    light = tx.new_record('LIGH', 'PD_CausticsLight')
-    addon = tx.new_record('ADDN', 'PD_CausticsAddOn')
-    art = tx.new_record('ARTO', 'PD_CausticsArt')
-    effect = tx.new_record('MGEF', 'PD_CausticsEffect')
-    spell = tx.new_record('SPEL', 'PD_CausticsAbility')
-
-    for f in fields_except(vanilla(master, 'LIGH', SRC_LIGHT), {'EDID'}):
-        if f.signature == 'NAM0':
-            f = Subrecord('NAM0', CAUSTIC_TEXTURE.encode() + b'\0')
-        elif f.signature == 'DAT2':
-            # DAT2 (decoded from vanilla spots): +4 radius m, +8 colour 0x00BBGGRR, +16 falloff exponent,
-            # +20 cone degrees, +24 near; +44 is 40 only on ShipLandingLight_BrightSpot (intensity? experiment).
-            d = bytearray(f.data)
-            struct.pack_into('<f', d, 4, LIGHT_RADIUS)
-            struct.pack_into('<I', d, 8, 0x00FFFFFF)
-            struct.pack_into('<f', d, 16, LIGHT_FALLOFF)
-            struct.pack_into('<f', d, 20, LIGHT_CONE)
-            struct.pack_into('<f', d, 44, LIGHT_BOOST)
-            f = Subrecord('DAT2', bytes(d))
-        light.node.fields.append(f)
-
-    for f in fields_except(vanilla(master, 'ADDN', SRC_ADDON), {'EDID'}):
-        if f.signature == 'DATA':
-            f = Subrecord('DATA', u32(ADDON_INDEX))
-        elif f.signature == 'LNAM':
-            f = Subrecord('LNAM', u32(light.node.form_id))
-        addon.node.fields.append(f)
-
-    art.node.fields += [Subrecord('OBND', bytes(24)), Subrecord('ODTY', bytes(4)),
-                        Subrecord('MODL', CAUSTIC_NIF.encode() + b'\0'), Subrecord('FLLD', u32(1)),
-                        Subrecord('DNAM', bytes.fromhex('0100000000000000'))]
-
-    for f in fields_except(vanilla(master, 'MGEF', SRC_EFFECT), {'EDID', 'VMAD', 'FULL', 'CTDA'}):
-        if f.signature == 'DATA':
-            data = bytearray(f.data)
-            data[36:40] = u32(art.node.form_id)
-            f = Subrecord('DATA', bytes(data))
-        effect.node.fields.append(f)
-
-    src_spell = vanilla(master, 'SPEL', SRC_SPELL)
-    spit = src_spell.get('SPIT').data
-    spell.node.fields += [Subrecord('OBND', bytes(24)), Subrecord('ODTY', bytes(4)),
-                          Subrecord('ETYP', src_spell.get('ETYP').data), Subrecord('DESC', bytes(4)),
-                          Subrecord('SPIT', spit), Subrecord('EFID', u32(effect.node.form_id)),
-                          Subrecord('EFIT', bytes(12)), Subrecord('EFIF', bytes(4)), Subrecord('MUID', bytes(4))]
+# --- retired local IDs 0x801-0x805: the sun-aimed caustic light (LIGH, ADDN, ARTO, MGEF, SPEL), removed 2026-11-16
+# (docs/CAUSTICS_LIGHT.md, git tag caustics-light). Reserved, never reused: saves may still reference them, and
+# PD_HelmetAir must stay 0x806.
+RETIRED_IDS = 5
 
 
 # --- air: a spacesuit helmet lets you breathe underwater ---
@@ -154,7 +97,8 @@ def main():
         with plugin.transaction() as tx:
             imad = tx.new_record('IMAD', 'PD_UnderwaterImod')
             imad.node.fields.append(Subrecord('REFL', blob))
-            add_caustics(tx, lo.plugins[0])
+            for _ in range(RETIRED_IDS):   # keep 0x801-0x805 unused
+                tx.allocator.allocate()
             add_helmet_air(tx, lo.plugins[0])
             tx.commit(str(OUT), load_order=LoadOrder(lo.plugins + [plugin]))
     print(f'wrote {OUT} ({OUT.stat().st_size} bytes)')

@@ -502,12 +502,9 @@ void pollSunProbe()
 }
 
 
-// --- caustics prototype (debug): Home adds PD_CausticsAbility to the player via the engine's Actor::AddSpell
-// (Address Library ID 101874, what Papyrus ObjectReference.AddSpell calls for actors), then dumps the player's 3D
-// tree around AddOnNode9101 to see whether the engine spawned PD_CausticsLight there. ---
+// --- our forms and the player: PD_HelmetAir is added with the engine's Actor::AddSpell (Address Library ID 101874,
+// what Papyrus ObjectReference.AddSpell calls for actors). ---
 using AddSpellFn = bool (*)(void* actor, void* spell, bool unk);
-constexpr std::size_t kNodeName = 0x10;       // NiObjectNET::name (BSFixedString -> char data)
-
 
 // Our plugin's forms by local ID. Only some form types keep editor IDs at runtime (IMAD does, SPEL doesn't), so the
 // runtime prefix of PD_UnderwaterImod (local 0x800) tells where PlayerDiving.esm loaded.
@@ -529,225 +526,9 @@ void* ourForm(std::uint32_t localId)
     const std::uint32_t full = light ? ((id & 0xFFFFF000u) | (localId & 0xFFF)) : ((id & 0xFF000000u) | localId);
     void* form = RE::TESForm::LookupByID(full);
     char line[160];
-    std::snprintf(line, sizeof(line), "[caustics] PD_UnderwaterImod %08X -> local %03X = %08X %p", id, localId, full,
-                  form);
+    std::snprintf(line, sizeof(line), "[form] PD_UnderwaterImod %08X -> local %03X = %08X %p", id, localId, full, form);
     g_logger->info(line);
     return form;
-}
-
-// NiNode children offset: CommonLibSF's 0x130 read nothing on 1.16.244. Find a BSTArray {u32 size, u32 cap, ptr}
-// whose entries are objects with vtables in the game image and printable names.
-std::size_t g_childrenOffset = 0;
-bool g_childrenPtrFirst = false;   // BSTArray layout {ptr, size, cap} instead of {size, cap, ptr}
-
-bool looksLikeNiObject(const void* p)
-{
-    static const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
-    __try {
-        const auto vt = *reinterpret_cast<const std::uintptr_t*>(p);
-        return vt > base && vt < base + 0x8000000;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-std::size_t findChildrenOffset(const void* node)
-{
-    for (std::size_t off = 0x40; off <= 0x600; off += 8) {
-        __try {
-            const auto* arr = static_cast<const std::uint8_t*>(node) + off;
-            for (int layout = 0; layout < 2; ++layout) {
-                const bool ptrFirst = layout == 1;
-                const std::uint32_t size = *reinterpret_cast<const std::uint32_t*>(arr + (ptrFirst ? 8 : 0));
-                const std::uint32_t cap = *reinterpret_cast<const std::uint32_t*>(arr + (ptrFirst ? 12 : 4));
-                void* const* data = *reinterpret_cast<void* const* const*>(arr + (ptrFirst ? 0 : 8));
-                if (size == 0 || size > 512 || cap < size || cap > 4096 || !data) continue;
-                // child arrays have empty slots: every non-null entry must look like an object, and at least one
-                int valid = 0;
-                bool ok = true;
-                for (std::uint32_t i = 0; i < size && i < 16 && ok; ++i) {
-                    if (!data[i]) continue;
-                    ok = looksLikeNiObject(data[i]);
-                    ++valid;
-                }
-                if (ok && valid > 0) {
-                    g_childrenPtrFirst = ptrFirst;
-                    return off;
-                }
-            }
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-        }
-    }
-    return 0;
-}
-
-const char* rttiName(const void* obj)
-{
-    static const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
-    __try {
-        const auto* vtbl = *reinterpret_cast<const std::uintptr_t* const*>(obj);
-        const auto col = vtbl[-1];
-        const auto tdRva = *reinterpret_cast<const std::uint32_t*>(col + 12);
-        return reinterpret_cast<const char*>(base + tdRva + 0x10);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return "?";
-    }
-}
-
-// NiObjectNET::name is a BSFixedString holding a BSStringPool::Entry* (0x18-byte header: _left, _length/_right,
-// _refCount, _flags); the characters follow the header. External entries point at their leaf through _left.
-bool nodeName(const void* node, char* out, std::size_t cap)
-{
-    out[0] = 0;
-    __try {
-        const auto* entry = *reinterpret_cast<const std::uint8_t* const*>(static_cast<const std::uint8_t*>(node) + kNodeName);
-        for (int hop = 0; entry && hop < 4; ++hop) {
-            const std::uint8_t flags = entry[0x14];
-            if (!(flags & 0x02) || hop == 3) break;   // kExternal (1 << 1): real text lives in the leaf (_left)
-            entry = *reinterpret_cast<const std::uint8_t* const*>(entry);
-        }
-        if (!entry) return true;
-        const char* name = reinterpret_cast<const char*>(entry + 0x18);
-        std::size_t i = 0;
-        for (; i + 1 < cap && name[i]; ++i) {
-            if (name[i] < 0x20 || name[i] > 0x7E) { out[0] = 0; return false; }
-            out[i] = name[i];
-        }
-        out[i] = 0;
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        out[0] = 0;
-        return false;
-    }
-}
-
-int nodeChildren(const void* node, void** out, int max)
-{
-    __try {
-        if (!g_childrenOffset) return 0;
-        const auto* arr = static_cast<const std::uint8_t*>(node) + g_childrenOffset;
-        const std::uint32_t size = *reinterpret_cast<const std::uint32_t*>(arr + (g_childrenPtrFirst ? 8 : 0));
-        void* const* data = *reinterpret_cast<void* const* const*>(arr + (g_childrenPtrFirst ? 0 : 8));
-        if (!data || size > 4096) return 0;
-        int n = 0;
-        for (std::uint32_t i = 0; i < size && n < max; ++i) {
-            if (data[i]) out[n++] = data[i];
-        }
-        return n;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return 0;
-    }
-}
-
-bool isNodeClass(const char* rtti)
-{
-    return std::strstr(rtti, "Node") != nullptr;
-}
-
-void* player3DLocked()
-{
-    auto* player = RE::PlayerCharacter::GetSingleton();
-    if (!player) return nullptr;
-    auto guard = player->loadedData.LockRead();
-    const RE::LOADED_REF_DATA* data = *guard;
-    return data ? data->data3D.get() : nullptr;
-}
-
-void* player3D()
-{
-    __try {
-        return player3DLocked();
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return nullptr;
-    }
-}
-
-void logNode(const void* node, int depth, const char* tag)
-{
-    char name[96];
-    nodeName(node, name, sizeof(name));
-    float t[3]{};
-    copyFloats(t, reinterpret_cast<const float*>(static_cast<const std::uint8_t*>(node) + 0x80 + 0x30), 3);   // world translate
-    char line[300];
-    std::snprintf(line, sizeof(line), "[caustics] %s %*s%s '%s' %p world=(%.2f,%.2f,%.2f)", tag, depth * 2, "",
-                  rttiName(node), name, node, t[0], t[1], t[2]);
-    g_logger->info(line);
-}
-
-// Breadth-first walk; logs nodes whose names mention our art, plus their subtrees.
-void dumpCausticsNodes()
-{
-    void* root = player3D();
-    if (!root) {
-        g_logger->info("[caustics] player 3D not available");
-        return;
-    }
-    if (!g_childrenOffset) {
-        // raw dump of the root node, to read the real layout if the search fails
-        for (std::size_t off = 0x40; off < 0x240; off += 0x20) {
-            std::uint64_t q[4]{};
-            copyFloats(reinterpret_cast<float*>(q), reinterpret_cast<const float*>(static_cast<const std::uint8_t*>(root) + off), 8);
-            char line[160];
-            std::snprintf(line, sizeof(line), "[caustics] root+%03zX: %016llX %016llX %016llX %016llX", off,
-                          static_cast<unsigned long long>(q[0]), static_cast<unsigned long long>(q[1]),
-                          static_cast<unsigned long long>(q[2]), static_cast<unsigned long long>(q[3]));
-            g_logger->info(line);
-        }
-        g_childrenOffset = findChildrenOffset(root);
-        if (!g_childrenOffset) {
-            g_childrenOffset = 0x170;   // read off the dump: {u32 size 16, u32 cap 16} at +0x170, data at +0x178
-            g_childrenPtrFirst = false;
-        }
-        // raw look at the first slots, whatever the scan said
-        std::uint64_t head[2]{};
-        copyFloats(reinterpret_cast<float*>(head), reinterpret_cast<const float*>(static_cast<const std::uint8_t*>(root) + g_childrenOffset), 4);
-        const auto* slots = reinterpret_cast<void* const*>(head[1]);
-        for (int i = 0; i < 6; ++i) {
-            std::uint64_t entry = 0, vt = 0;
-            copyFloats(reinterpret_cast<float*>(&entry), reinterpret_cast<const float*>(slots + i), 2);
-            if (entry) copyFloats(reinterpret_cast<float*>(&vt), reinterpret_cast<const float*>(entry), 2);
-            char name[96] = "";
-            if (entry) nodeName(reinterpret_cast<void*>(entry), name, sizeof(name));
-            char line[220];
-            std::snprintf(line, sizeof(line), "[caustics] child[%d] = %016llX vt=%016llX %s '%s'", i,
-                          static_cast<unsigned long long>(entry), static_cast<unsigned long long>(vt),
-                          entry ? rttiName(reinterpret_cast<void*>(entry)) : "-", name);
-            g_logger->info(line);
-        }
-        char line[120];
-        std::snprintf(line, sizeof(line), "[caustics] NiNode children offset: +%zX%s%s", g_childrenOffset,
-                      g_childrenOffset ? "" : " (not found)", g_childrenPtrFirst ? " (ptr-first layout)" : "");
-        g_logger->info(line);
-    }
-    struct Item { void* node; int depth; };
-    static Item queue[8192];
-    int head = 0, tail = 0, matches = 0, visited = 0;
-    queue[tail++] = { root, 0 };
-    while (head < tail && visited < 8000) {
-        Item it = queue[head++];
-        ++visited;
-        char name[96];
-        nodeName(it.node, name, sizeof(name));
-        const char* cls = rttiName(it.node);
-        const bool hit = std::strstr(name, "AddOn") || std::strstr(name, "addOn") || std::strstr(name, "PD_") ||
-                         std::strstr(name, "9101") || std::strstr(cls, "Light");
-        if (hit && matches < 40) {
-            ++matches;
-            logNode(it.node, it.depth, "match");
-            void* kids[32];
-            const int n = isNodeClass(cls) ? nodeChildren(it.node, kids, 32) : 0;
-            for (int i = 0; i < n; ++i) logNode(kids[i], it.depth + 1, "child");
-        }
-        if (it.depth < 40 && isNodeClass(cls)) {
-            void* kids[256];
-            const int n = nodeChildren(it.node, kids, 256);
-            for (int i = 0; i < n && tail < 8192; ++i) queue[tail++] = { kids[i], it.depth + 1 };
-        }
-    }
-    char line[160];
-    std::snprintf(line, sizeof(line), "[caustics] walked %d nodes from %s %p, %d matches", visited, rttiName(root), root,
-                  matches);
-    g_logger->info(line);
 }
 
 void* playerActor()
@@ -775,41 +556,6 @@ bool callAddSpell(void* actor, void* spell)
     }
 }
 
-// Engine "apply art object to reference" (what Papyrus VisualEffect.Play calls: 0x141EEAB80 -> 0x140359390),
-// Address Library ID 38092: (ref, art, duration (-1 = until stopped), facing ref, flag, flag, ...). It writes to its
-// 7th argument's home slot ([rsp+0xD0] in its frame), so declare two more arguments: with only six the write
-// trampled the caller's locals (first prototype).
-using ApplyArtFn = void* (*)(void* ref, void* art, float duration, void* facing, bool b1, bool b2, void* spare7,
-                             void* spare8);
-
-ApplyArtFn applyArtFunction()
-{
-    static REL::Relocation<ApplyArtFn> fn{ REL::ID(38092) };
-    return fn.get();
-}
-
-void* callApplyArt(void* ref, void* art)
-{
-    ApplyArtFn fn = applyArtFunction();
-    __try {
-        return fn(ref, art, -1.0f, nullptr, false, false, nullptr, nullptr);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return nullptr;
-    }
-}
-
-// The effect ApplyArtObject returns owns the art's 3D; find our NIF root (named PD_CausticsAddOn) among the
-// pointers it holds (directly, or one object deeper) and remember the path for per-frame aiming.
-void* g_causticsEffect = nullptr;
-void* g_causticsRoot = nullptr;
-
-bool nameIs(const void* obj, const char* want)
-{
-    if (!obj || !looksLikeNiObject(obj)) return false;
-    char name[64];
-    return nodeName(obj, name, sizeof(name)) && std::strcmp(name, want) == 0;
-}
-
 void* readPtr(const void* base, std::size_t off)
 {
     std::uint64_t v = 0;
@@ -817,50 +563,8 @@ void* readPtr(const void* base, std::size_t off)
     return reinterpret_cast<void*>(v);
 }
 
-// Bounded search from the effect for the node that carries the light (AddOnNode9101), or our NIF root. Logs every
-// named object at the first level so a miss still shows the structure.
-void* findNamed(void* obj, int depth, const char* const* names, int nameCount, int& budget, bool log)
-{
-    if (!obj || depth > 3 || budget <= 0 || !looksLikeNiObject(obj)) return nullptr;
-    for (std::size_t a = 0; a < 0x200 && budget > 0; a += 8) {
-        void* p = readPtr(obj, a);
-        if (!p || p == obj || !looksLikeNiObject(p)) continue;
-        --budget;
-        char name[64];
-        const bool named = nodeName(p, name, sizeof(name)) && name[0];
-        if (log && named) {
-            char line[200];
-            std::snprintf(line, sizeof(line), "[caustics]   effect+%03zX -> %s '%s' %p", a, rttiName(p), name, p);
-            g_logger->info(line);
-        }
-        for (int i = 0; named && i < nameCount; ++i) {
-            if (std::strcmp(name, names[i]) == 0) return p;
-        }
-        if (void* hit = findNamed(p, depth + 1, names, nameCount, budget, false)) return hit;
-    }
-    return nullptr;
-}
-
-void* findEffectRoot(void* effect)
-{
-    static const char* const names[] = { "AddOnNode9101", "PD_CausticsAddOn" };
-    int budget = 20000;
-    void* hit = findNamed(effect, 0, names, 2, budget, true);
-    char line[200];
-    char name[64] = "";
-    if (hit) nodeName(hit, name, sizeof(name));
-    std::snprintf(line, sizeof(line), "[caustics] effect %p (%s): %s %s '%s' %p (budget left %d)", effect,
-                  rttiName(effect), hit ? "found" : "NOT found", hit ? rttiName(hit) : "", name, hit, budget);
-    g_logger->info(line);
-    return hit;
-}
-
-// --- per-frame caustics motion: aim the light node's +X (spot axis) along the sunlight, spin it around that axis
-// and drift it in a slow circle so the caustic network slides and morphs. NiAVObject: local rotation rows at +0x40
-// (3 x float4), local translate +0x70; world rotation +0x80. Column-vector convention: a node's axes are the columns
-// of its rotation (the NIF's 90-degree turn mapped +X to -Z exactly that way). ---
-constexpr std::size_t kLocalRot = 0x40, kLocalPos = 0x70, kWorldRot = 0x80;
-
+// Direction the sunlight travels (unit, world, z up; z < 0 while the sun is up): Sky +0x680. At night it may be the
+// moon's light, so daylight also checks the planet's hour.
 bool readSun(float d[3])
 {
     void* sky = currentSky();
@@ -872,91 +576,19 @@ bool readSun(float d[3])
     return true;
 }
 
-// Place the art root so the light (its child AddOnNode9101: +Z causticsHeight, spot axis turned to -Z) sits on the
-// water surface above the player along the sun ray and shines along the sunlight. Caustics form at the surface, so
-// the light's own falloff and 20 m radius fade them with depth. Parked far below when not wanted.
-// Root local transform: rotation rows at +0x40 (3 x float4), translate +0x70; parent world rotation +0x80, world
-// translate +0xB0 (column-vector convention: a node's axes are the columns of its rotation).
-constexpr std::size_t kWorldPos = 0xB0;
-std::atomic<float> g_waterZ{ 0.0f };
+std::atomic<float> g_waterZ{ 0.0f };   // water surface height (world z), from the swim step
 
-float hourDaylight(float* hourOut);
-
-void placeCaustics(void* root, float seconds, bool active)
-{
-    void* parent = readPtr(root, 0x38);
-    if (!parent || !looksLikeNiObject(parent)) return;
-    float P[3][4]{};
-    float ppos[3]{};
-    copyFloats(&P[0][0], reinterpret_cast<const float*>(static_cast<const std::uint8_t*>(parent) + kWorldRot), 12);
-    copyFloats(ppos, reinterpret_cast<const float*>(static_cast<const std::uint8_t*>(parent) + kWorldPos), 3);
-
-    float d[3] = { 0.0f, 0.0f, -1.0f };
-    float sun[3];
-    const bool sunUp = readSun(sun) && sun[2] < -0.05f && hourDaylight(nullptr) > 0.05f;   // not by moonlight
-    if (sunUp) {
-        d[0] = sun[0]; d[1] = sun[1]; d[2] = sun[2];
-    }
-    // light direction in parent space, and an orthonormal frame spun around it
-    float c0[3];
-    for (int j = 0; j < 3; ++j) c0[j] = P[0][j] * d[0] + P[1][j] * d[1] + P[2][j] * d[2];
-    float n = std::sqrt(c0[0] * c0[0] + c0[1] * c0[1] + c0[2] * c0[2]);
-    if (n < 1e-4f) return;
-    for (float& v : c0) v /= n;
-    float ref[3] = { 0.0f, 0.0f, 1.0f };
-    if (std::fabs(c0[2]) > 0.9f) { ref[0] = 1.0f; ref[2] = 0.0f; }
-    float u[3] = { ref[1] * c0[2] - ref[2] * c0[1], ref[2] * c0[0] - ref[0] * c0[2], ref[0] * c0[1] - ref[1] * c0[0] };
-    n = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
-    for (float& v : u) v /= n;
-    const float w[3] = { c0[1] * u[2] - c0[2] * u[1], c0[2] * u[0] - c0[0] * u[2], c0[0] * u[1] - c0[1] * u[0] };
-    const float spin = seconds * g_config.causticsSpin, cs = std::cos(spin), sn = std::sin(spin);
-    const float x[3] = { cs * u[0] + sn * w[0], cs * u[1] + sn * w[1], cs * u[2] + sn * w[2] };
-    const float z[3] = { -c0[0], -c0[1], -c0[2] };
-    const float y[3] = { z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0] };
-    const float L[3][4] = { { x[0], y[0], z[0], 0.0f }, { x[1], y[1], z[1], 0.0f }, { x[2], y[2], z[2], 0.0f } };
-
-    float local[3] = { 0.0f, 0.0f, -100000.0f };   // parked far below the world
-    if (active && sunUp) {
-        // surface point S above the player along the sun ray, then root = S + h * d (the child adds h along -d)
-        const float waterZ = g_waterZ.load(std::memory_order_relaxed);
-        const float t = (waterZ - ppos[2]) / -d[2];
-        const float r = g_config.causticsDrift, a = seconds * 0.35f;
-        const float rootWorld[3] = { ppos[0] - t * d[0] + g_config.causticsHeight * d[0] + r * std::cos(a),
-                                     ppos[1] - t * d[1] + g_config.causticsHeight * d[1] + r * std::sin(a * 0.8f),
-                                     waterZ + g_config.causticsHeight * d[2] };
-        const float delta[3] = { rootWorld[0] - ppos[0], rootWorld[1] - ppos[1], rootWorld[2] - ppos[2] };
-        for (int j = 0; j < 3; ++j) local[j] = P[0][j] * delta[0] + P[1][j] * delta[1] + P[2][j] * delta[2];
-    }
-    copyFloats(reinterpret_cast<float*>(static_cast<std::uint8_t*>(root) + kLocalRot), &L[0][0], 12);
-    copyFloats(reinterpret_cast<float*>(static_cast<std::uint8_t*>(root) + kLocalPos), local, 3);
-}
-
-// --- automatic underwater systems (main thread) ---
-// Caustics: attached once the player swims (ApplyArtObject; temp effects die on load, so the state resets on load),
-// found by name after the 3D loads, validated every frame before any write. Helmet air: PD_HelmetAir added once per
-// session.
+// --- automatic underwater systems (main thread): PD_HelmetAir added once per session. (The sun-aimed caustic light
+// that lived here was removed on 2026-11-16; recipe in docs/CAUSTICS_LIGHT.md, code at git tag caustics-light.) ---
 bool g_helmetAirAdded = false;
-ULONGLONG g_causticsAttachAt = 0;
-ULONGLONG g_causticsFindAt = 0;
-
-bool causticsValid()
-{
-    return g_causticsEffect && g_causticsRoot && readPtr(g_causticsEffect, 0x80) == g_causticsRoot &&
-           nameIs(g_causticsRoot, "PD_CausticsAddOn");
-}
 
 void resetUnderwaterState()
 {
-    g_causticsEffect = nullptr;
-    g_causticsRoot = nullptr;
-    g_causticsAttachAt = g_causticsFindAt = 0;
     g_helmetAirAdded = false;
 }
 
 void pollUnderwaterSystems(bool swimming)
 {
-    const ULONGLONG now = GetTickCount64();
-    static const ULONGLONG start = now;
     if (swimming && !g_helmetAirAdded) {
         g_helmetAirAdded = true;
         void* spell = ourForm(0x806);   // PD_HelmetAir
@@ -966,34 +598,6 @@ void pollUnderwaterSystems(bool swimming)
         std::snprintf(line, sizeof(line), "[air] AddSpell(player, PD_HelmetAir %p) -> %d (0 = already had it)", spell,
                       added ? 1 : 0);
         g_logger->info(line);
-    }
-    if (!g_config.causticsEnabled) {
-        return;
-    }
-    if (g_causticsRoot && !causticsValid()) {
-        g_logger->info("[caustics] effect gone (load or cell change); will re-attach");
-        g_causticsEffect = g_causticsRoot = nullptr;
-    }
-    if (swimming && !g_causticsEffect && now >= g_causticsAttachAt) {
-        g_causticsAttachAt = now + 5000;   // retry at most every 5 s
-        void* art = ourForm(0x803);         // PD_CausticsArt
-        void* actor = playerActor();
-        g_causticsEffect = (art && actor) ? callApplyArt(actor, art) : nullptr;
-        char line[160];
-        std::snprintf(line, sizeof(line), "[caustics] attached: ApplyArtObject -> %p", g_causticsEffect);
-        g_logger->info(line);
-        g_causticsFindAt = now + 1500;   // the art's 3D loads asynchronously
-    }
-    if (g_causticsFindAt && now >= g_causticsFindAt) {
-        g_causticsFindAt = 0;
-        g_causticsRoot = g_causticsEffect ? findEffectRoot(g_causticsEffect) : nullptr;
-        if (!g_causticsRoot || nameIs(g_causticsRoot, "AddOnNode9101")) {
-            g_causticsRoot = nullptr;   // only the NIF root is handled
-            g_causticsEffect = nullptr;
-        }
-    }
-    if (g_causticsRoot) {
-        placeCaustics(g_causticsRoot, (now - start) / 1000.0f, swimming);
     }
 }
 

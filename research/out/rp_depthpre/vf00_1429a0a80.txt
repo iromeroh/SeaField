@@ -1,0 +1,21 @@
+; function 0x1429a0a80..0x1429a0ac6
+1429a0a80: mov qword ptr [rsp + 8], rbx
+1429a0a85: push rdi
+1429a0a86: sub rsp, 0x20
+1429a0a8a: mov ebx, edx
+1429a0a8c: mov rdi, rcx
+1429a0a8f: lea rax, [rip + 0x2533ff2]   ; [0x144ed4a88] f=72.9595 q=40eb914201000000
+1429a0a96: mov qword ptr [rcx], rax
+1429a0a99: add rcx, 0xd8
+1429a0aa0: call 0x1428caea0
+1429a0aa5: nop 
+1429a0aa6: test bl, 1
+1429a0aa9: je 0x1429a0ab8
+1429a0aab: mov edx, 0x110
+1429a0ab0: mov rcx, rdi
+1429a0ab3: call 0x14365cdb0
+1429a0ab8: mov rax, rdi
+1429a0abb: mov rbx, qword ptr [rsp + 0x30]
+1429a0ac0: add rsp, 0x20
+1429a0ac4: pop rdi
+1429a0ac5: ret 

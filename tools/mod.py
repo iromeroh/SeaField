@@ -37,11 +37,10 @@ BUILT = [  # (source, destination)
     (ROOT / 'build-vs' / 'Release' / 'PlayerDiving.dll', PLUGINS / 'PlayerDiving.dll'),
     (ROOT / 'build' / ESM, DATA / ESM),
     (EXAMPLE, PLUGINS / 'PlayerDiving.ini.example'),
-    (ROOT / 'stage' / 'Data' / 'PlayerDiving - Textures.ba2', DATA / 'PlayerDiving - Textures.ba2'),
-    (ROOT / 'stage' / 'Data' / 'meshes' / 'playerdiving' / 'causticsaddon.nif',
-     DATA / 'Meshes' / 'PlayerDiving' / 'CausticsAddOn.nif'),
 ]
-OWN_DIRS = [DATA / 'Meshes' / 'PlayerDiving']   # removed by retire when empty
+# Files earlier builds put in the game folder (the caustic light, removed 2026-11-16): install and retire delete them.
+OBSOLETE = [DATA / 'PlayerDiving - Textures.ba2', DATA / 'Meshes' / 'PlayerDiving' / 'CausticsAddOn.nif']
+OWN_DIRS = [DATA / 'Meshes' / 'PlayerDiving']   # removed when empty
 GAME_FILES = [dst for _, dst in BUILT] + [INI]
 
 
@@ -72,10 +71,24 @@ def newest_backup_ini():
     return candidates[-1] if candidates else None
 
 
+def remove_obsolete(check):
+    """Delete files only earlier builds installed (the caustic light), then their folders if empty."""
+    for f in OBSOLETE:
+        if f.exists():
+            print(f'{"would remove" if check else "remove  "} {f.relative_to(GAME)} (no longer used)')
+            if not check:
+                f.unlink()
+    for d in OWN_DIRS:
+        if d.is_dir() and not any(d.iterdir()):
+            print(f'{"would remove" if check else "remove  "} {d.relative_to(GAME)} (empty folder)')
+            if not check:
+                d.rmdir()
+
+
 def install(check):
     for src, _ in BUILT:
         if not src.exists():
-            sys.exit(f'missing build output: {src}  (build_windows.cmd, tools/build_assets.py, tools/build_plugin.py)')
+            sys.exit(f'missing build output: {src}  (build_windows.cmd, tools/build_plugin.py)')
     if not PLUGINS.is_dir():
         sys.exit(f'SFSE plugin folder not found: {PLUGINS}')
     verb = 'would copy' if check else 'copy    '
@@ -87,6 +100,7 @@ def install(check):
             if not check:
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dst)
+    remove_obsolete(check)
     if INI.exists():
         print(f'kept     {INI.name} (existing, may carry your edits)')
     else:
@@ -123,12 +137,7 @@ def retire(check):
             f.unlink()
     if not present:
         print('nothing  no PlayerDiving files in the game folder')
-    for d in OWN_DIRS:
-        # empty after removal (in --check: holds nothing but the files listed above)
-        if d.is_dir() and all(f in present for f in d.iterdir()):
-            print(f'{"would remove" if check else "remove  "} {d.relative_to(GAME)} (folder)')
-            if not check:
-                d.rmdir()
+    remove_obsolete(check)
     if esm_enabled():
         print(f'{"would remove" if check else "remove  "} *{ESM} line from Plugins.txt')
         if not check:

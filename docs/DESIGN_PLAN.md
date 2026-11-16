@@ -128,3 +128,10 @@ Steps:
 - S3: screen-space caustics on the seabed from the reconstructed world position (sun-aligned, animated), possibly
   replacing the gobo light; light shafts as a cheap radial blur toward the sun's screen position.
 Risks: DLSS/FSR/XeSS change resolutions and jitter; frame generation; render-graph internals unknown until S0.
+
+## 2026-11-16: caustic light removed
+
+The sun-aimed caustic light (ApplyArtObject + LIGH gobo, P1) read as a lit spot following the player and fell below
+the water shader's quality; the shader's surface, shafts and in-scatter replace it. Removed from the DLL, the ESM
+(local IDs 0x801-0x805 stay reserved; PD_HelmetAir remains 0x806) and the game folder (texture BA2, NIF). Rebuild
+recipe, also for a power/ability effect: docs/CAUSTICS_LIGHT.md; exact code at git tag `caustics-light`.

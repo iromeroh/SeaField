@@ -2,8 +2,6 @@
 
 Layout (Data/ at the ZIP root, as Vortex expects):
   Data/PlayerDiving.esm
-  Data/PlayerDiving - Textures.ba2
-  Data/Meshes/PlayerDiving/CausticsAddOn.nif
   Data/SFSE/Plugins/PlayerDiving.dll
   Data/SFSE/Plugins/PlayerDiving.ini           the game's INI as tested (--example-ini: the repo example instead)
   Data/SFSE/Plugins/PlayerDiving.ini.example
@@ -34,7 +32,8 @@ Requires: SFSE, Address Library for SFSE Plugins.
 
 - C dives, Space rises; swimming forward while looking down/up also dives/rises.
 - No air underwater unless your helmet is on (vanilla drowning otherwise).
-- Underwater colour/brightness per water type, sun-aimed animated caustics, third-person camera underwater.
+- Underwater light drawn into the scene: distance fade per water type, the surface seen from below (sky window,
+  waves that follow the weather's wind, sun glint), light shafts, day and night; third-person camera underwater.
 - Enable PlayerDiving.esm in the load order (Vortex does this for you).
 - Settings: Data\\SFSE\\Plugins\\PlayerDiving.ini (all keys documented in PlayerDiving.ini.example).
 - Log: Documents\\My Games\\Starfield\\SFSE\\Logs\\PlayerDiving.log

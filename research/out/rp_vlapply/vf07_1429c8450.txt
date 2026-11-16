@@ -1,0 +1,65 @@
+; function 0x1429c8450..0x1429c8542
+1429c8450: push rbp
+1429c8452: push rbx
+1429c8453: push rdi
+1429c8454: push r14
+1429c8456: push r15
+1429c8458: mov rbp, rsp
+1429c845b: sub rsp, 0x50
+1429c845f: mov rcx, rdx
+1429c8462: mov rdi, r8
+1429c8465: mov r14, rdx
+1429c8468: call 0x142a7d600
+1429c846d: mov rcx, qword ptr [rip + 0x38327bc]
+1429c8474: mov r8b, 2
+1429c8477: mov edx, 0x1fe4a
+1429c847c: mov qword ptr [rbp + 0x38], rax
+1429c8480: mov rcx, qword ptr [rcx + 0xb0]
+1429c8487: call 0x142a1b350
+1429c848c: mov rcx, qword ptr [rip + 0x383279d]
+1429c8493: mov r9d, eax
+1429c8496: mov rdx, qword ptr [rcx + 0xb0]
+1429c849d: mov r8, qword ptr [rdx + 0x20]
+1429c84a1: mov rcx, qword ptr [rdx + 0x28]
+1429c84a5: sub rcx, r8
+1429c84a8: sar rcx, 3
+1429c84ac: cmp r9, rcx
+1429c84af: jb 0x1429c84b6
+1429c84b1: xor r15d, r15d
+1429c84b4: jmp 0x1429c84ba
+1429c84b6: mov r15, qword ptr [r8 + r9*8]
+1429c84ba: mov eax, dword ptr [r14 + 0x140]
+1429c84c1: mov rbx, qword ptr [r14 + rax*8 + 0x108]
+1429c84c9: mov rax, qword ptr [rip + 0x2facc98]   ; [0x145975168] f=0 q=0000000000000000
+1429c84d0: mov ecx, dword ptr [rbx + 0x24]
+1429c84d3: mov rdx, qword ptr [rax + 0x108]
+1429c84da: and ecx, 0xffffff
+1429c84e0: mov rax, qword ptr [rdx + 0x40]
+1429c84e4: mov ecx, dword ptr [rax + rcx*4]
+1429c84e7: imul r8, rcx, 0x210
+1429c84ee: add r8, qword ptr [rdx + 0x3c8]
+1429c84f5: cmp byte ptr [rip + 0x35d9f2c], 0
+1429c84fc: jne 0x1429c850f
+1429c84fe: mov rcx, qword ptr [r8]
+1429c8501: movzx eax, cl
+1429c8504: shr al, 7
+1429c8507: test al, 1
+1429c8509: je 0x1429c850f
+1429c850b: xor al, al
+1429c850d: jmp 0x1429c8514
+1429c850f: mov rcx, qword ptr [r8]
+1429c8512: mov al, 1
+1429c8514: shr rcx, 0x16
+1429c8518: test cl, 1
+1429c851b: je 0x1429c8525
+1429c851d: test al, al
+1429c851f: je 0x1429c8525
+1429c8521: mov al, 1
+1429c8523: jmp 0x1429c8527
+1429c8525: xor al, al
+1429c8527: test r15, r15
+1429c852a: je 0x1429c8a8d
+1429c8530: test al, al
+1429c8532: je 0x1429c8a8d
+1429c8538: mov rbx, qword ptr [rbx + 0x28]
+1429c853c: mov r8d, 0x67
