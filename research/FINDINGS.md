@@ -218,4 +218,5 @@ Starfield 1.16.244, 2560x1600, no upscaler (TAA), DLSS Streamline loaded (comman
   +0xB0 world position, +0x180 worldToCam rows (screen x = row0.p / row3.p, y = row1.p / row3.p), +0x1C0 frustum:
   in game l -0.9 r 0.9 t 0.5625 b -0.5625 near 0.05 far 6000. Depth is reverse-Z: viewZ = near / depth. CONFIRMED.
 - Planet local hour: Papyrus Game.GetLocalTime() native = 0x14200FDD0, Address Library 117451, `float ()`,
-  no VM arguments (reads a calendar/planet value, 12 without a planet). Form 0x38 is not GameHour in Starfield.
+  no VM arguments (reads a calendar/planet value, 12 without a planet). It dereferences a global without a null
+  check: calling it at the main menu crashed the game on start. Call it in a loaded game only, under SEH. Form 0x38 is not GameHour in Starfield.
