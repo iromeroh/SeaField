@@ -19,6 +19,7 @@ struct Config
     float nearPlane{ 0.1f };      // metres; depth is assumed reverse-Z, viewZ = near / depth (calibration pending)
     float maxDistance{ 400.0f };  // metres; farther pixels (sky) are treated as this far
     float inscatterScale{ 4.0f }; // brightness of the water colour that replaces lost light
+    float distanceScale{ 0.5f };  // view-distance absorption = Kd * this (gameplay visibility; 1 = Kd as is)
 };
 
 bool install(Logger& logger, const Config& config);

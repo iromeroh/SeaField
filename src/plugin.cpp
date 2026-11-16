@@ -167,6 +167,7 @@ void applyShaderKey(const std::string& key, const std::string& value)
         else if (key == "near_plane") c.nearPlane = std::stof(value);
         else if (key == "max_distance") c.maxDistance = std::stof(value);
         else if (key == "inscatter_scale") c.inscatterScale = std::stof(value);
+        else if (key == "distance_scale") c.distanceScale = std::stof(value);
     } catch (const std::exception&) {
         g_logger.warn("Invalid [Shader] value for '" + key + "': '" + value + "'.");
     }

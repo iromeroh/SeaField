@@ -702,7 +702,7 @@ void drawWater(void* ctx, void* res)
     g_gpu.device->CreateRenderTargetView(scene, &rv, rtv);
 
     const float constants[12] = {
-        p.kd[0], p.kd[1], p.kd[2], g_cfg.nearPlane,
+        p.kd[0] * g_cfg.distanceScale, p.kd[1] * g_cfg.distanceScale, p.kd[2] * g_cfg.distanceScale, g_cfg.nearPlane,
         p.inscatter[0] * g_cfg.inscatterScale, p.inscatter[1] * g_cfg.inscatterScale,
         p.inscatter[2] * g_cfg.inscatterScale, (std::min)(1.0f, p.strength),
         g_cfg.maxDistance, 0.0f, 0.0f, 0.0f,
