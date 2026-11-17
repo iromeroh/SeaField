@@ -236,3 +236,5 @@ Starfield 1.16.244, 2560x1600, no upscaler (TAA), DLSS Streamline loaded (comman
   Strength, turbulence. Live (same shift): +0x40 horizontal angle, +0x48 speed. Vanilla wind FORCs: None 0,
   Light01 0.25, Medium01 0.5, Heavy01 0.7, VeryHeavy01 0.8; all at 90 degrees, strength 1.
   Example: Weather_PartlyCloudy_C5_Clear (0C3044) -> WeatherPartlyCloudyTemplate (0E838C) -> ForceDataWindLight01.
+  CONFIRMED in game 2026-11-16: live read `weather 000C3044 force 0013094E speed 0.25 angle 90` (WTHS +0x280 ->
+  FORC +0x40 angle, +0x48 speed).
