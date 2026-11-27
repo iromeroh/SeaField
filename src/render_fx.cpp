@@ -627,11 +627,17 @@ float vnoise(float2 p)
     float2 u = f * f * (3 - 2 * f);
     return lerp(lerp(hash(i), hash(i + float2(1, 0)), u.x), lerp(hash(i + float2(0, 1)), hash(i + float2(1, 1)), u.x), u.y);
 }
-// wave-focused light: thin bright ridges where two drifting noises sum to 1 (mean ~0.2)
-float focus(float2 p, float t)
+// wave-focused light: thin bright ridges where two drifting noises sum to 1 (mean ~0.2). p is world xy (m), freq the
+// pattern frequency (1/m). The two noises travel at the world velocities of waveHeight's swell and ripples, so the
+// light the waves focus moves with them (downwind, at the weather's wind speed).
+float focus(float2 p, float freq, float t)
 {
-    float a = vnoise(p + float2(t * 0.11, t * 0.07));
-    float b = vnoise(p * 1.7 - float2(t * 0.05, t * 0.13));
+    float2 w = waves.yz;
+    float2 across = float2(-w.y, w.x);
+    float2 swell = w * (0.35 * misc2.w / (0.9 * waves.x));
+    float2 ripple = (w * 0.8 + across * 0.3) * (0.6 * misc2.w / (2.3 * waves.x));
+    float a = vnoise((p - swell * t) * freq);
+    float b = vnoise((p - ripple * t) * freq * 1.7);
     float r = 1 - abs(a + b - 1);
     return r * r * r * r;
 }
@@ -714,7 +720,7 @@ PSOut PS(float4 pos : SV_Position)
             float2 entry = camScreen.xy + p.xy + sun.xy * (depthP / sun.z);
             float w = exp(-dot(c, 0.333.xxx) * s);                  // fades with distance from the eye
             float sharp = 1 / (1 + depthP * 0.05);                  // beams blur out with depth
-            float f = focus(entry * misc.w, misc.y);
+            float f = focus(entry, misc.w, misc.y);
             acc += (f - 0.2) * sharp * exp(-dot(kd, 0.333.xxx) * depthP) * w;
             wsum += w;
         }
@@ -737,7 +743,7 @@ PSOut PS(float4 pos : SV_Position)
         float3 sunW = normalize(sun + (n - float3(0, 0, 1)) * 0.75);   // the sun as seen through the tilted patch
         float sd = saturate(dot(d, sunW));
         float glint = (pow(sd, 900) + 0.08 * pow(sd, 40)) * surfGlint.w * sunDay.w * win;
-        float sparkle = focus(hit * 1.3, misc.y * 1.5) * 0.8;         // wave-focused bright filaments
+        float sparkle = focus(hit, 1.3, misc.y) * 0.8;         // wave-focused bright filaments
         float3 sky = surfGlint.xyz * (1 + rim + sparkle);
         float3 mirror = inscDepth.xyz * (0.45 + 0.4 * sparkle);
         float3 surf = lerp(mirror, sky, win) + glint;
@@ -870,20 +876,25 @@ bool createPipeline(GCL* cl)
 
 bool checkFormats(ID3D12Resource* scene, ID3D12Resource* depth, D3D12_RESOURCE_DESC& sceneDesc)
 {
-    static ID3D12Resource* okScene = nullptr;
-    static ID3D12Resource* okDepth = nullptr;
+    // Checked every frame (GetDesc is cheap; freed buffers' addresses get reused). The game alternates two scene
+    // buffers and recreates them at each new render size (dynamic resolution, upscalers; 2026-11-26 log), so the
+    // last few accepted pairs are remembered only to log each pair once.
+    struct Pair { ID3D12Resource* scene; ID3D12Resource* depth; UINT64 width; UINT height; };
+    static Pair logged[4]{};
+    static unsigned next = 0;
     static int warnings = 0;
     sceneDesc = scene->GetDesc();
-    if (scene == okScene && depth == okDepth) {
-        return true;
-    }
     const D3D12_RESOURCE_DESC dd = depth->GetDesc();
     const bool ok = sceneDesc.Format == DXGI_FORMAT_R11G11B10_FLOAT && dd.Format == DXGI_FORMAT_R32G8X24_TYPELESS &&
                     sceneDesc.Width == dd.Width && sceneDesc.Height == dd.Height &&
                     (sceneDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
     if (ok) {
-        okScene = scene;
-        okDepth = depth;
+        for (const Pair& pair : logged) {
+            if (pair.scene == scene && pair.depth == depth && pair.width == dd.Width && pair.height == dd.Height) {
+                return true;
+            }
+        }
+        logged[next++ % 4] = { scene, depth, dd.Width, dd.Height };
         char line[160];
         std::snprintf(line, sizeof(line), "[shader] scene %p / depth %p %llux%u accepted", static_cast<void*>(scene),
                       static_cast<void*>(depth), static_cast<unsigned long long>(dd.Width), dd.Height);

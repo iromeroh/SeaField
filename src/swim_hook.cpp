@@ -268,20 +268,25 @@ void playerSwimStep(void* ctrl, const Sample& before)
     }
     const float pitch = haveCamera ? cameraPitch(cam, g_config.pitchAxis) : 0.0f;
 
+    const float floatDepth = 1.2f;   // fPlayerWaterSurface:Havok default; refined once logs confirm the reference
+    const float depth = after.waterZ - after.pos[2];
+
     const ULONGLONG now = GetTickCount64();
     if (now - g_dive.lastStep > 1000) {
-        // A fresh swim session (just entered the water or loaded a save).
-        g_dive.diving = false;
+        // A fresh swim session: just entered the water, loaded a save, or back from a menu/inventory (the game
+        // pauses swim steps). Still below the float line = still diving, so the third-person camera clamp stays
+        // lifted (2026-11-26: menus sent the camera to the surface).
+        g_dive.diving = g_config.enabled && depth > floatDepth + g_config.takeOverMargin;
         g_dive.vz = 0.0f;
         if (g_config.diagnostics) {
-            g_logger->info("Player entered the swimming state.");
+            char line[96];
+            std::snprintf(line, sizeof(line), "Player entered the swimming state (depth %.2f, diving %d).", depth,
+                          g_dive.diving ? 1 : 0);
+            g_logger->info(line);
         }
     }
     g_dive.lastStep = now;
     ++g_dive.steps;
-
-    const float floatDepth = 1.2f;   // fPlayerWaterSurface:Havok default; refined once logs confirm the reference
-    const float depth = after.waterZ - after.pos[2];
     const float dt = (after.dt > 0.0f && after.dt < 0.1f) ? after.dt : (1.0f / 60.0f);
 
     float wanted = std::nanf("");
