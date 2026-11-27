@@ -1,7 +1,9 @@
 #include "underwater_fx.h"
 
+#include "planet_life.h"
 #include "render_fx.h"
 
+#include "RE/P/PlayerCamera.h"
 #include "RE/P/PlayerCharacter.h"
 #include "RE/S/Sky.h"
 #include "RE/T/TESForm.h"
@@ -601,6 +603,67 @@ void pollUnderwaterSystems(bool swimming)
     }
 }
 
+// --- the camera's own depth (main thread) ---
+// The swim step reports the camera depth only while the game has the player swimming; wading in, or a camera that
+// dips under first, must switch the look on as well. GetWaterHeight (ID 62673, FUN_140AEEAB0, as the third-person
+// camera calls it): bool (cell, &pos, &outHeight, &outWaterForm, 0.0f, false, false); false = no water there.
+using GetWaterHeightFn = std::uint64_t (*)(void* cell, const float* pos, float* outHeight, void** outWater, float a5,
+                                           std::uint8_t a6, std::uint8_t a7);
+std::uint32_t g_directWaterId = 0;   // water form at the camera, when the player's own water type is not set yet
+
+bool callWaterHeight(GetWaterHeightFn fn, void* cell, const float* pos, float& height, void*& water)
+{
+    __try {
+        height = 0.0f;
+        water = nullptr;
+        return (fn(cell, pos, &height, &water, 0.0f, 0, 0) & 0xFF) != 0 && std::isfinite(height);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool cameraAndCell(float pos[4], void*& cell)
+{
+    __try {
+        auto* camera = RE::PlayerCamera::GetSingleton();
+        auto* player = RE::PlayerCharacter::GetSingleton();
+        if (!camera || !camera->cameraRoot || !player) return false;
+        const auto* node = reinterpret_cast<const std::uint8_t*>(camera->cameraRoot.get());
+        const float* t = reinterpret_cast<const float*>(node + 0x80 + 0x30);   // world translate
+        pos[0] = t[0];
+        pos[1] = t[1];
+        pos[2] = t[2];
+        pos[3] = 0.0f;
+        cell = *reinterpret_cast<void* const*>(reinterpret_cast<const std::uint8_t*>(player) + 0xB0);   // parentCell
+        return cell != nullptr && std::isfinite(pos[2]);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool directCameraDepth(float& depth, float& waterZ)
+{
+    static GetWaterHeightFn fn = nullptr;
+    static bool failed = false;
+    if (failed) return false;
+    if (!fn) {
+        try {
+            fn = reinterpret_cast<GetWaterHeightFn>(REL::Relocation<std::uintptr_t>{ REL::ID(62673) }.address());
+        } catch (...) {
+            failed = true;
+            return false;
+        }
+    }
+    float pos[4];
+    void* cell = nullptr;
+    if (!cameraAndCell(pos, cell)) return false;
+    void* water = nullptr;
+    if (!callWaterHeight(fn, cell, pos, waterZ, water)) return false;
+    depth = waterZ - pos[2];
+    if (water) g_directWaterId = formIdOf(water);
+    return true;
+}
+
 // --- per-frame logic (main thread) ---
 
 bool resolveImod()
@@ -781,6 +844,9 @@ void publishWaterView(float depth)
             v.windDir[1] = dir[1];
         }
     }
+    if (v.strength > 0.0f) {
+        v.fauna = PlanetLife::faunaLevel(*g_logger);   // cached per planet
+    }
     RenderFx::publish(v);
 
     static ULONGLONG lastLog = 0;
@@ -805,7 +871,12 @@ void frame()
 
     // Underwater only while the swim step keeps reporting (it stops when the player leaves the water).
     const bool fresh = now - g_cameraDepthTick.load(std::memory_order_relaxed) < 1000;
-    const float depth = fresh ? g_cameraDepth.load(std::memory_order_relaxed) : -1.0f;
+    float depth = fresh ? g_cameraDepth.load(std::memory_order_relaxed) : -1.0f;
+    float directDepth = 0.0f, directWaterZ = 0.0f;
+    if (directCameraDepth(directDepth, directWaterZ)) {   // also before the game counts the player as swimming
+        depth = directDepth;
+        g_waterZ.store(directWaterZ, std::memory_order_relaxed);
+    }
     const bool under = depth > g_config.startDepth;
 
     if (g_config.waterProbe) {
@@ -828,7 +899,8 @@ void frame()
         if (g_config.waterProbe) {
             probeWater(currentWaterForm());
         }
-        const std::uint32_t id = currentWaterFormId();
+        std::uint32_t id = currentWaterFormId();
+        if (!id) id = g_directWaterId;   // not swimming yet: the water at the camera
         if (id != g_fx.waterId) {
             g_fx.waterId = id;
             g_fx.profile = profileFor(id);

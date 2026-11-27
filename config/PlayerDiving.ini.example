@@ -115,3 +115,31 @@ shafts = 0.8
 shaft_scale = 0.15
 ; technical: fallback for the camera's near plane in metres (normally read from the game). Leave as is
 near_plane = 0.1
+
+[Fauna]
+; Shoals of fish drawn underwater (our own drawing, not game creatures): each shoal is a randomly generated species
+; (size, body shape, tail, stripes, colours, shimmer). They keep their distance and flee when you come close.
+; true / false
+enabled = true
+; how many shoals swim around you at once on the liveliest worlds (0..16)
+shoals = 4
+; true: only planets with animal life have fish, more of them the richer the planet's fauna
+; (abundant = all shoals, moderate 3/4, marginal 1/2, primordial 1/4; lifeless = none)
+living_planets_only = true
+; true: show fish anyway where the planet's fauna can't be read (a game update could break the lookup)
+unknown_planets = true
+; fish per shoal multiplier. Each shoal is 1 fish up to 256 (small species) or about 6 (the biggest);
+; lone fish and pairs are common, huge shoals rare
+density = 1.0
+; fish length multiplier
+size = 1.0
+; swimming speed multiplier
+speed = 1.0
+; metres: fish closer than this flee from you
+flee_distance = 4.0
+; metres: where new shoals appear (behind you, so you don't see them pop in)
+spawn_distance = 26
+; strength of the iridescent flashes on the scales
+shimmer = 1.0
+; lighting multiplier for the fish
+brightness = 1.0

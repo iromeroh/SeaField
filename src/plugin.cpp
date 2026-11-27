@@ -1,5 +1,6 @@
 #include "logger.h"
 #include "camera_hook.h"
+#include "fauna.h"
 #include "render_fx.h"
 #include "render_probe.h"
 #include "swim_hook.h"
@@ -24,6 +25,7 @@ DiveConfig g_config;
 UnderwaterFx::Config g_fxConfig;
 bool g_renderProbe = false;   // research: render-graph probe (water shader S0)
 RenderFx::Config g_shaderConfig;
+Fauna::Config g_faunaConfig;
 
 std::string trimCopy(std::string value)
 {
@@ -180,6 +182,27 @@ void applyShaderKey(const std::string& key, const std::string& value)
     }
 }
 
+void applyFaunaKey(const std::string& key, const std::string& value)
+{
+    Fauna::Config& c = g_faunaConfig;
+    try {
+        if (key == "enabled") c.enabled = parseBool(value);
+        else if (key == "shoals") c.shoals = std::stoi(value);
+        else if (key == "density") c.density = std::stof(value);
+        else if (key == "size") c.size = std::stof(value);
+        else if (key == "speed") c.speed = std::stof(value);
+        else if (key == "flee_distance") c.fleeDistance = std::stof(value);
+        else if (key == "spawn_distance") c.spawnDistance = std::stof(value);
+        else if (key == "shimmer") c.shimmer = std::stof(value);
+        else if (key == "brightness") c.brightness = std::stof(value);
+        else if (key == "living_planets_only") c.livingPlanetsOnly = parseBool(value);
+        else if (key == "unknown_planets") c.unknownPlanets = parseBool(value);
+        else g_logger.warn("Unknown [Fauna] key '" + key + "'.");
+    } catch (const std::exception&) {
+        g_logger.warn("Invalid [Fauna] value for '" + key + "': '" + value + "'.");
+    }
+}
+
 void applyIniConfig()
 {
     const std::filesystem::path iniPath = std::filesystem::path("Data") / "SFSE" / "Plugins" / "PlayerDiving.ini";
@@ -211,6 +234,8 @@ void applyIniConfig()
             applyUnderwaterKey(key, value);
         } else if (section == "shader") {
             applyShaderKey(key, value);
+        } else if (section == "fauna") {
+            applyFaunaKey(key, value);
         }
     }
 }
@@ -246,6 +271,7 @@ extern "C" __declspec(dllexport) bool SFSEPlugin_Load(const SFSEInterface* sfse)
         }
         CameraHook::install(sfse, g_logger);
         UnderwaterFx::install(sfse, g_logger, g_fxConfig);
+        Fauna::configure(g_faunaConfig);
         RenderFx::install(g_logger, g_shaderConfig);
         if (g_renderProbe) {
             RenderProbe::install(g_logger);

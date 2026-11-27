@@ -135,3 +135,56 @@ The sun-aimed caustic light (ApplyArtObject + LIGH gobo, P1) read as a lit spot 
 the water shader's quality; the shader's surface, shafts and in-scatter replace it. Removed from the DLL, the ESM
 (local IDs 0x801-0x805 stay reserved; PD_HelmetAir remains 0x806) and the game folder (texture BA2, NIF). Rebuild
 recipe, also for a power/ability effect: docs/CAUSTICS_LIGHT.md; exact code at git tag `caustics-light`.
+
+## Fauna (plan 2026-11-27)
+
+Goal (user): alive but not crowded waters; familiar and weird forms; shimmering fish shoals fleeing the diver,
+star-shaped and worm-like creatures creeping on the bottom, brightly coloured crab-like critters; parametrizable.
+
+Two layers:
+1. Ambient life drawn by our own render pass (this mod): many cheap animals, no game records, no AI. Fogged and lit
+   by the water model, depth-tested against the scene. Not scannable, no collision (fleeing hides that), visible only
+   underwater (the pass runs only then).
+2. Large peaceful creatures (next, user 2026-11-27): the game has one swimmer body plan (SwimmerARace,
+   CreatureSwimmer_Default_MT, LvlSwimmerA, EncSwimmerA01Template, CCT_Instance_Name_Swimmer001-015), a predator.
+   Real actors: fightable/scannable; check spawn frequency and whether a peaceful variant is possible.
+
+Why not moving NIFs/actors for layer 1: script-moved PlaceAtMe refs don't move, attached refs vanish outside their
+cell (memory), new animation graphs are heavy, and per-animal AI rules out shoals of hundreds.
+
+Layer 1 steps: F0 PoC shoals (built 2026-11-27, below); F1 tuning + per-water density; F2 seabed creatures (crabs,
+stars, worms) placed from the depth buffer; F3 per-planet species from the planet seed, night glow; F4 optional
+motion vectors if TAA/DLSS ghosting shows.
+
+F0 (src/fauna.cpp CPU, src/render_fx.cpp kFishShader): after the water pass, one instanced draw of up to 512 fish
+(489 vertices each, body generated in the vertex shader: 10x8 lofted ellipse, forked tail, dorsal fin; travelling
+wave swim). Each shoal = a random species (length 7-45 cm, body height/width, tail, bars, countershaded colours, 25%
+brilliant, 15% disc-shaped, thin-film iridescence). Boids around a wandering anchor; shoal panics and turns away
+near the diver, single fish flee within flee_distance; shoals beyond 2x spawn_distance respawn behind the camera.
+Own D32 depth (reverse-Z, GREATER) for fish vs fish, manual test against scene depth 0x29. INI [Fauna].
+Offline sim check (scratch harness): 60 s, 167-236 fish, no NaN, none above the surface.
+Open questions for the in-game test: camera offsets ~0 (log [fauna]), orientation/scale right, ghosting, cost.
+
+F0 in game 2026-11-27: shoals show up and look fine (user). Asked: fish only on living planets; in shallow water
+fish could be chased into the land, they should return to deeper water. Built (untested in game):
+- Planet life (src/planet_life.cpp): ObjectReference.GetCurrentPlanet native (ID 118491, `PlanetData* (vm, stack,
+  ref)`, returns form type 0xBA PNDT) on the main thread; PNDT keywords PlanetFaunaAbundance00None..04Abundant
+  (0x295EAF/AE/AD/AB/AC) + PlanetFaunaExists (0x169593). PlanetData has no BGSKeywordForm base (RTTI), so the
+  keyword component is located at runtime by the BGSKeywordForm vtable (ID 399850): embedded, behind a pointer or
+  in a pointer array (log [life]). Shoals = ceil(shoals * level); unknown planet -> INI unknown_planets.
+- Land avoidance: 9 probes per shoal (centre + 8 directions at the shoal's reach), drawn as points after the fish;
+  each reads the scene depth where it projects (behind a surface = land) into a UAV, copied to a readback ring and
+  read 4 frames later. Ahead blocked -> turn to the clear probe with the most open water; centre inside land ->
+  rise; stuck 2 s -> respawn out of sight. Offline: shoreline test 0% fish beyond it (38.8% without probes).
+
+2026-11-27 (user: living-planet + shoreline work well; shoals look scripted, too line-like; the water look should
+start as soon as the camera is under water). Built, untested in game:
+- Shoal behaviour modes (fauna.cpp pickMode): Cruise (smooth meander from two slow turning waves, speed and depth
+  swells, rare sudden darts), Mill (ring around a drifting centre), Ball (spinning ball, 12+ fish), Split (halves
+  part and merge, 8+ fish), Hover (nearly still, loose). Fleeing/avoiding land forces Cruise (balls burst). Fish
+  align with neighbours' mean velocity instead of the anchor's, plus individual wobble and speed. Offline: a
+  100-fish shoal was parallel (>0.9) 41% of 4 min, below 0.5 32%.
+- Water look onset: the camera depth was only measured inside the swim step (player in the swimming state). Now
+  the main-thread task also calls GetWaterHeight (ID 62673; returns bool water found) at the camera position with
+  the player's parent cell every frame; its water form stands in until the player's own water type is set.
+  start_depth stays 0.05 m.

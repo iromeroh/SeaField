@@ -47,6 +47,7 @@ struct WaterView
     float surfaceGain{ 1.0f };   // live multiplier of surface brightness
     float wind{ -1.0f };         // 0..1 weather wind strength, < 0 unknown
     float windDir[2]{ 1.0f, 0.0f };   // world xy direction the wind blows towards
+    float fauna{ -1.0f };        // the planet's fauna level 0..1 (planet_life.h), < 0 unknown
 };
 
 bool install(Logger& logger, const Config& config);

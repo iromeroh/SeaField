@@ -1,5 +1,7 @@
 #include "render_fx.h"
 
+#include "fauna.h"
+
 #include "RE/N/NiAVObject.h"
 #include "RE/P/PlayerCamera.h"
 
@@ -27,6 +29,11 @@ constexpr std::size_t kExecuteSlot = 7;
 constexpr int kSceneSlot = 2;
 constexpr int kDepthSlot = 6;
 constexpr UINT kRing = 64;
+constexpr UINT kFishConstants = 56;   // the water's 48 + fishParams + camOffset
+constexpr UINT kFishSlots = 8;        // upload ring of fish instance buffers (frames in flight, generously)
+constexpr UINT kFishVerts = 489;      // body 10 x 8 quads (480) + forked tail (6) + dorsal fin (3)
+constexpr UINT kFishTable = 4;        // descriptors per fish draw: depth, fish, probes (SRV), results (UAV)
+constexpr UINT kProbeLag = 4;         // probe results are read this many frames after they were drawn
 constexpr UINT kNumConstants = 48;   // 12 float4, see the shader cbuffer   // descriptor ring (frames in flight x draws per frame, generously)
 constexpr D3D12_RESOURCE_STATES kSceneState =
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -760,6 +767,194 @@ PSOut PS(float4 pos : SV_Position)
 }
 )";
 
+
+// ---------------------------------------------------------------------------------------------------------------
+// Fish (src/fauna.cpp): one instanced draw, the body built in the vertex shader from the vertex index (no mesh), the
+// swimming a travelling wave along the body. Lit by the same water model, fogged by its own distance, depth-tested
+// against the scene by hand (reverse-Z: larger = nearer) and against other fish with our own depth buffer.
+const char kFishShader[] = R"(
+Texture2D<float> depthTex : register(t0);
+struct Fish { float4 pos; float4 dir; float4 back; float4 belly; float4 shape; };
+StructuredBuffer<Fish> fishes : register(t1);
+cbuffer Params : register(b0)
+{
+    float4 cNear;  float4 kdStr;  float4 inscDepth;  float4 sunDay;  float4 surfGlint;
+    float4 row0;   float4 row1;   float4 row3;       float4 misc;    float4 camScreen;
+    float4 misc2;  float4 waves;
+    float4 fishParams;   // x brightness, y shimmer
+    float4 camOffset;    // worldToCam rows 0, 1, 3 applied to the camera position (translation part)
+};
+
+struct VSOut
+{
+    float4 pos : SV_Position;
+    float3 wpos : TEXCOORD0;   // camera-relative
+    float3 n : TEXCOORD1;
+    float u : TEXCOORD2;       // 0 nose .. 1 tail base (> 1 tail fin)
+    nointerpolation uint id : TEXCOORD3;
+    float fin : TEXCOORD4;
+};
+
+static const uint S = 10;
+static const uint R = 8;
+static const uint BODY = S * R * 6;
+static const uint cu[6] = { 0, 1, 1, 0, 1, 0 };
+static const uint cr[6] = { 0, 0, 1, 0, 1, 1 };
+
+float profile(float u)
+{
+    float a = 0.05 + 0.92 * u;
+    return pow(saturate(sin(3.14159 * a)), 0.6) * (1 - 0.55 * u * u) + 0.04;
+}
+float bend(float u, float phase, float L) { return 0.09 * L * (0.15 + u * u) * sin(phase - 5.5 * u); }
+
+VSOut VS(uint vid : SV_VertexID, uint iid : SV_InstanceID)
+{
+    Fish f = fishes[iid];
+    float L = f.pos.w;
+    float H0 = f.shape.x * L * 0.5;
+    float phase = f.dir.w;
+    float3 lp, ln;
+    float u, fin = 0;
+    if (vid < BODY)
+    {
+        uint quad = vid / 6, corner = vid % 6;
+        uint s = quad / R, r = quad % R;
+        u = (s + cu[corner]) / (float)S;
+        float th = (r + cr[corner]) / (float)R * 6.28318;
+        float h = H0 * profile(u);
+        float w = h * f.shape.y;
+        lp = float3(L * (0.5 - u), w * cos(th) + bend(u, phase, L), h * sin(th));
+        float nose = u < 0.2 ? (0.2 - u) / 0.2 * max(h, w) * 1.5 : 0;
+        ln = normalize(float3(nose, h * cos(th), w * sin(th)) + 1e-6);
+    }
+    else
+    {
+        fin = 1;
+        uint k = vid - BODY;
+        float tl = f.shape.z * L;
+        float x0 = -0.5 * L;
+        if (k < 6)   // forked tail: (centre, upper tip, notch), (centre, notch, lower tip)
+        {
+            uint c = k % 3;
+            float2 pts[6] = { float2(0, 0), float2(tl, 0.75 * tl), float2(0.55 * tl, 0),
+                              float2(0, 0), float2(0.55 * tl, 0), float2(tl, -0.75 * tl) };
+            float2 q = pts[k];
+            u = 1 + q.x / max(L, 1e-3) * 1.4;
+            lp = float3(x0 - q.x, bend(u, phase, L), q.y);
+        }
+        else         // dorsal fin
+        {
+            uint c = k - 6;
+            float us[3] = { 0.3, 0.62, 0.36 };
+            u = us[c];
+            float top = H0 * profile(u) + (c == 2 ? f.shape.z * L * 0.45 : 0);
+            lp = float3(L * (0.5 - u), bend(u, phase, L), top);
+        }
+        ln = float3(0, 1, 0);
+    }
+    float3 fw = f.dir.xyz;
+    float3 side = cross(float3(0, 0, 1), fw);
+    side = length(side) < 1e-3 ? float3(0, 1, 0) : normalize(side);
+    float3 up = cross(fw, side);
+    float3 wr = f.pos.xyz + fw * lp.x + side * lp.y + up * lp.z;
+    VSOut o;
+    o.wpos = wr;
+    o.n = fw * ln.x + side * ln.y + up * ln.z;
+    o.u = u;
+    o.id = iid;
+    o.fin = fin;
+    float w = dot(row3.xyz, wr) + camOffset.z;
+    // depth = near / view z, as the engine's reverse-Z buffer (w = |row3| * view z)
+    o.pos = float4(dot(row0.xyz, wr) + camOffset.x, dot(row1.xyz, wr) + camOffset.y, cNear.w * length(row3.xyz), w);
+    return o;
+}
+
+float4 PS(VSOut i) : SV_Target
+{
+    float raw = depthTex.Load(int3(i.pos.xy, 0));
+    if (i.pos.z < raw) discard;   // behind the scene
+    Fish f = fishes[i.id];
+    float d = max(length(i.wpos), 1e-3);
+    float3 V = -i.wpos / d;
+    float3 N = normalize(i.n);
+    if (dot(N, V) < 0) N = -N;
+    float3 kd = kdStr.xyz;
+    float depthBelow = max(inscDepth.w - i.wpos.z, 0);
+    float3 down = exp(-kd * depthBelow);       // daylight reaching the fish
+    float day = sunDay.w;
+    float3 sun = sunDay.xyz;
+    float3 skyBelow = surfGlint.xyz;
+
+    // countershaded body (dark back, light belly), optional bars, plainer fins
+    float top = saturate(0.5 + 0.8 * dot(N, float3(0, 0, 1)));
+    float3 albedo = lerp(f.belly.rgb, f.back.rgb, top);
+    if (i.fin > 0.5) albedo = lerp(f.back.rgb, f.belly.rgb, 0.3) * 0.8;
+    else if (f.shape.w > 0)
+    {
+        float st = frac(i.u * f.shape.w + f.belly.w * 7);
+        albedo *= lerp(1, 0.45, smoothstep(0.35, 0.45, st) * smoothstep(0.75, 0.65, st) * top);
+    }
+    float3 ambient = inscDepth.xyz * 0.5 + skyBelow * 0.12 * down * saturate(N.z * 0.5 + 0.5);
+    float3 diffuse = skyBelow * 0.35 * down * saturate(dot(N, sun)) * day;
+    float3 col = albedo * (ambient + diffuse) * fishParams.x;
+
+    // iridescent scales: a thin-film hue that shifts with the viewing angle, flashing where the flank mirrors the
+    // sun or the bright surface
+    float ndv = saturate(dot(N, V));
+    float3 film = 0.5 + 0.5 * cos(6.28318 * ((1 - ndv) * 1.6 + f.belly.w + float3(0, 0.33, 0.67)));
+    float3 r = reflect(-V, N);
+    float spec = pow(saturate(dot(r, sun)), 30) * day * 3 + pow(saturate(r.z), 4) * 0.25;
+    col += film * (skyBelow * down * spec + inscDepth.xyz * pow(1 - ndv, 3) * 0.6) * f.back.w * fishParams.y *
+           (i.fin > 0.5 ? 0.3 : 1.0);
+
+    // the water between the eye and the fish (as the water pass)
+    float3 c = cNear.xyz;
+    float3 T = exp(-c * d);
+    float3 k = c - kd * (i.wpos.z / d);
+    float3 scatter = abs(k) > 1e-4 ? c / k * (1 - exp(-k * d)) : c * d;
+    float3 fogged = col * T + inscDepth.xyz * scatter;
+    return float4(lerp(col, fogged, kdStr.w), 1);
+}
+
+// Land probes (fauna.cpp buildProbes): one point per probe on the top pixel row; each reads the scene depth where its
+// world point projects and reports whether the point lies behind a surface (inside land, a rock, a hull).
+StructuredBuffer<float4> probes : register(t2);
+RWStructuredBuffer<float4> results : register(u0);
+struct ProbeOut { float4 pos : SV_Position; nointerpolation uint id : TEXCOORD0; };
+
+ProbeOut VSProbe(uint vid : SV_VertexID)
+{
+    ProbeOut o;
+    o.pos = float4((vid + 0.5) / camScreen.z * 2 - 1, 1 - 1 / camScreen.w, 0.5, 1);
+    o.id = vid;
+    return o;
+}
+
+void PSProbe(ProbeOut i)
+{
+    float3 p = probes[i.id].xyz;
+    float dist = max(length(p), 1e-3);
+    float4 r = float4(0, 0, dist, fishParams.z);   // unknown unless it projects on screen
+    float rowLen = length(row3.xyz);
+    float w = dot(row3.xyz, p) + camOffset.z;
+    if (w > cNear.w * rowLen)
+    {
+        float2 ndc = float2(dot(row0.xyz, p) + camOffset.x, dot(row1.xyz, p) + camOffset.y) / w;
+        if (all(abs(ndc) < 0.98))
+        {
+            int2 px = int2((ndc.x * 0.5 + 0.5) * camScreen.z, (0.5 - ndc.y * 0.5) * camScreen.w);
+            float raw = depthTex.Load(int3(px, 0));
+            float viewZ = raw > 0 ? cNear.w / raw : 1e6;
+            float sceneDist = min(viewZ / max(dot(p / dist, row3.xyz / rowLen), 1e-3), 1e6);
+            r.x = dist > sceneDist + 0.3 ? 2 : 1;
+            r.y = sceneDist;
+        }
+    }
+    results[i.id] = r;
+}
+)";
+
 struct Gpu
 {
     bool failed = false;
@@ -774,6 +969,32 @@ struct Gpu
     UINT ring = 0;
     ID3DBlob* vs = nullptr;
     ID3DBlob* ps = nullptr;
+    // fish
+    bool fishFailed = false;
+    bool fishReady = false;
+    ID3DBlob* fishVs = nullptr;
+    ID3DBlob* fishPs = nullptr;
+    ID3DBlob* probeVs = nullptr;
+    ID3DBlob* probePs = nullptr;
+    ID3D12PipelineState* probePso = nullptr;
+    ID3D12Resource* probeUpload = nullptr;
+    std::uint8_t* probeMapped = nullptr;
+    ID3D12Resource* probeResults = nullptr;   // GPU-written (UAV), copied into probeReadback each frame
+    ID3D12Resource* probeReadback = nullptr;
+    const std::uint8_t* readbackMapped = nullptr;
+    std::uint32_t probeTag[kFishSlots]{};
+    int probeCount[kFishSlots]{};
+    ID3D12RootSignature* fishRoot = nullptr;
+    ID3D12PipelineState* fishPso = nullptr;
+    ID3D12Resource* fishUpload = nullptr;
+    std::uint8_t* fishMapped = nullptr;
+    UINT fishRing = 0;
+    ID3D12DescriptorHeap* dsvHeap = nullptr;
+    ID3D12Resource* fishDepth = nullptr;
+    UINT64 fishDepthW = 0;
+    UINT fishDepthH = 0;
+    struct Retired { ID3D12Resource* r = nullptr; UINT64 frame = 0; } retired[8];
+    UINT64 fishFrame = 0;
 };
 Gpu g_gpu;
 std::mutex g_gpuMutex;
@@ -794,7 +1015,30 @@ bool compileShaders()
         }
         return true;
     };
-    return compile("VS", "vs_5_0", &g_gpu.vs) && compile("PS", "ps_5_0", &g_gpu.ps);
+    if (!(compile("VS", "vs_5_0", &g_gpu.vs) && compile("PS", "ps_5_0", &g_gpu.ps))) {
+        return false;
+    }
+    if (Fauna::config().enabled) {
+        const auto fish = [&](const char* entry, const char* target, ID3DBlob** out) {
+            const HRESULT hr = D3DCompile(kFishShader, sizeof(kFishShader) - 1, "PlayerDivingFish", nullptr, nullptr,
+                                          entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, out, &errors);
+            if (FAILED(hr)) {
+                g_logger->error(std::string("[fauna] compile ") + entry + " failed: " +
+                                (errors ? static_cast<const char*>(errors->GetBufferPointer()) : "?"));
+                if (errors) {
+                    errors->Release();
+                    errors = nullptr;
+                }
+                return false;
+            }
+            return true;
+        };
+        g_gpu.fishFailed = !(fish("VS", "vs_5_0", &g_gpu.fishVs) && fish("PS", "ps_5_0", &g_gpu.fishPs) &&
+                             fish("VSProbe", "vs_5_0", &g_gpu.probeVs) && fish("PSProbe", "ps_5_0", &g_gpu.probePs));
+    } else {
+        g_gpu.fishFailed = true;
+    }
+    return true;
 }
 
 bool createPipeline(GCL* cl)
@@ -858,7 +1102,8 @@ bool createPipeline(GCL* cl)
         return false;
     }
 
-    D3D12_DESCRIPTOR_HEAP_DESC hd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kRing,
+    // slots 0..kRing-1: the water's depth SRV; kRing + kFishTable * slot: the fish table (fauna)
+    D3D12_DESCRIPTOR_HEAP_DESC hd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kRing * (1 + kFishTable),
                                    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
     D3D12_DESCRIPTOR_HEAP_DESC rd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kRing, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
     if (FAILED(g_gpu.device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap),
@@ -872,6 +1117,301 @@ bool createPipeline(GCL* cl)
     g_gpu.rtvStride = g_gpu.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     g_logger->info("[shader] pipeline ready");
     return true;
+}
+
+void transition(GCL* cl, ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to);
+
+bool createFishPipeline()
+{
+    ID3D12Device* dev = g_gpu.device;
+    const D3D12_DESCRIPTOR_RANGE ranges[2] = { { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 0, 0 },
+                                               { D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 3 } };
+    D3D12_ROOT_PARAMETER params[2]{};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[0].Constants = { 0, 0, kFishConstants };
+    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[1].DescriptorTable = { 2, ranges };
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_ROOT_SIGNATURE_DESC rs{ 2, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+    ID3DBlob* blob = nullptr;
+    ID3DBlob* errors = nullptr;
+    if (FAILED(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors))) {
+        g_logger->error("[fauna] root signature serialize failed");
+        return false;
+    }
+    const HRESULT hrRoot = dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                                    __uuidof(ID3D12RootSignature),
+                                                    reinterpret_cast<void**>(&g_gpu.fishRoot));
+    blob->Release();
+    if (FAILED(hrRoot)) {
+        g_logger->error("[fauna] CreateRootSignature failed");
+        return false;
+    }
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+    pd.pRootSignature = g_gpu.fishRoot;
+    pd.VS = { g_gpu.fishVs->GetBufferPointer(), g_gpu.fishVs->GetBufferSize() };
+    pd.PS = { g_gpu.fishPs->GetBufferPointer(), g_gpu.fishPs->GetBufferSize() };
+    pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    pd.SampleMask = UINT_MAX;
+    pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pd.RasterizerState.DepthClipEnable = TRUE;
+    pd.DepthStencilState.DepthEnable = TRUE;
+    pd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    pd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER;   // reverse-Z
+    pd.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+    pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pd.NumRenderTargets = 1;
+    pd.RTVFormats[0] = DXGI_FORMAT_R11G11B10_FLOAT;
+    pd.SampleDesc.Count = 1;
+    if (FAILED(dev->CreateGraphicsPipelineState(&pd, __uuidof(ID3D12PipelineState),
+                                                reinterpret_cast<void**>(&g_gpu.fishPso)))) {
+        g_logger->error("[fauna] CreateGraphicsPipelineState failed");
+        return false;
+    }
+    // probe pipeline: points on the top pixel row, no colour or depth writes, results through the UAV
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pp = pd;
+    pp.VS = { g_gpu.probeVs->GetBufferPointer(), g_gpu.probeVs->GetBufferSize() };
+    pp.PS = { g_gpu.probePs->GetBufferPointer(), g_gpu.probePs->GetBufferSize() };
+    pp.BlendState.RenderTarget[0].RenderTargetWriteMask = 0;
+    pp.DepthStencilState.DepthEnable = FALSE;
+    pp.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+    pp.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
+    if (FAILED(dev->CreateGraphicsPipelineState(&pp, __uuidof(ID3D12PipelineState),
+                                                reinterpret_cast<void**>(&g_gpu.probePso)))) {
+        g_logger->error("[fauna] probe pipeline failed");
+        return false;
+    }
+    const auto buffer = [&](D3D12_HEAP_TYPE type, UINT64 bytes, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state,
+                            ID3D12Resource** out) {
+        D3D12_HEAP_PROPERTIES hp{ type };
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = bytes;
+        rd.Height = 1;
+        rd.DepthOrArraySize = 1;
+        rd.MipLevels = 1;
+        rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        rd.Flags = flags;
+        return SUCCEEDED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, state, nullptr,
+                                                      __uuidof(ID3D12Resource), reinterpret_cast<void**>(out)));
+    };
+    const UINT64 probeBytes = static_cast<UINT64>(Fauna::kMaxProbes) * 16;
+    if (!buffer(D3D12_HEAP_TYPE_UPLOAD, probeBytes * kFishSlots, D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ, &g_gpu.probeUpload) ||
+        !buffer(D3D12_HEAP_TYPE_DEFAULT, probeBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COMMON, &g_gpu.probeResults) ||
+        !buffer(D3D12_HEAP_TYPE_READBACK, probeBytes * kFishSlots, D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_COPY_DEST, &g_gpu.probeReadback) ||
+        FAILED(g_gpu.probeUpload->Map(0, nullptr, reinterpret_cast<void**>(&g_gpu.probeMapped))) ||
+        FAILED(g_gpu.probeReadback->Map(0, nullptr, reinterpret_cast<void**>(const_cast<std::uint8_t**>(&g_gpu.readbackMapped))))) {
+        g_logger->error("[fauna] probe buffers failed");
+        return false;
+    }
+    D3D12_HEAP_PROPERTIES upload{ D3D12_HEAP_TYPE_UPLOAD };
+    D3D12_RESOURCE_DESC bd{};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = static_cast<UINT64>(kFishSlots) * Fauna::kMaxFish * sizeof(Fauna::Instance);
+    bd.Height = 1;
+    bd.DepthOrArraySize = 1;
+    bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (FAILED(dev->CreateCommittedResource(&upload, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                            nullptr, __uuidof(ID3D12Resource),
+                                            reinterpret_cast<void**>(&g_gpu.fishUpload))) ||
+        FAILED(g_gpu.fishUpload->Map(0, nullptr, reinterpret_cast<void**>(&g_gpu.fishMapped)))) {
+        g_logger->error("[fauna] instance buffer failed");
+        return false;
+    }
+    D3D12_DESCRIPTOR_HEAP_DESC dh{ D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+    if (FAILED(dev->CreateDescriptorHeap(&dh, __uuidof(ID3D12DescriptorHeap),
+                                         reinterpret_cast<void**>(&g_gpu.dsvHeap)))) {
+        g_logger->error("[fauna] DSV heap failed");
+        return false;
+    }
+    g_logger->info("[fauna] fish pipeline ready");
+    return true;
+}
+
+// Our own depth buffer for fish against fish, at the render size; replaced ones are released 16 frames later.
+bool ensureFishDepth(UINT64 w, UINT h)
+{
+    for (auto& old : g_gpu.retired) {
+        if (old.r && g_gpu.fishFrame - old.frame > 16) {
+            old.r->Release();
+            old.r = nullptr;
+        }
+    }
+    if (g_gpu.fishDepth && g_gpu.fishDepthW == w && g_gpu.fishDepthH == h) {
+        return true;
+    }
+    if (g_gpu.fishDepth) {
+        bool parked = false;
+        for (auto& old : g_gpu.retired) {
+            if (!old.r) {
+                old = { g_gpu.fishDepth, g_gpu.fishFrame };
+                parked = true;
+                break;
+            }
+        }
+        if (!parked) {
+            return false;   // too many resizes at once: keep the old one alive and skip this frame
+        }
+        g_gpu.fishDepth = nullptr;
+    }
+    D3D12_HEAP_PROPERTIES heap{ D3D12_HEAP_TYPE_DEFAULT };
+    D3D12_RESOURCE_DESC td{};
+    td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    td.Width = w;
+    td.Height = h;
+    td.DepthOrArraySize = 1;
+    td.MipLevels = 1;
+    td.Format = DXGI_FORMAT_D32_FLOAT;
+    td.SampleDesc.Count = 1;
+    td.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+    D3D12_CLEAR_VALUE clear{};
+    clear.Format = DXGI_FORMAT_D32_FLOAT;
+    clear.DepthStencil.Depth = 0.0f;
+    if (FAILED(g_gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &td,
+                                                     D3D12_RESOURCE_STATE_DEPTH_WRITE, &clear,
+                                                     __uuidof(ID3D12Resource),
+                                                     reinterpret_cast<void**>(&g_gpu.fishDepth)))) {
+        g_logger->error("[fauna] depth buffer failed");
+        g_gpu.fishFailed = true;
+        return false;
+    }
+    g_gpu.fishDepthW = w;
+    g_gpu.fishDepthH = h;
+    g_gpu.device->CreateDepthStencilView(g_gpu.fishDepth, nullptr,
+                                         g_gpu.dsvHeap->GetCPUDescriptorHandleForHeapStart());
+    return true;
+}
+
+// Called inside drawWater, with the scene bound as our render target and our descriptor heap set.
+void drawFish(GCL* cl, ID3D12Resource* depth, D3D12_CPU_DESCRIPTOR_HANDLE rtv, const D3D12_RESOURCE_DESC& sd,
+              UINT slot, const float* waterConstants, const CameraData& cam, const RenderFx::WaterView& v)
+{
+    static LARGE_INTEGER freq{}, last{};
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    const float dt = last.QuadPart ? static_cast<float>(now.QuadPart - last.QuadPart) / freq.QuadPart : 0.0f;
+    last = now;
+    if (g_gpu.fishFailed || !cam.ok || !Fauna::config().enabled) {
+        return;
+    }
+    if (!g_gpu.fishReady) {
+        g_gpu.fishReady = createFishPipeline();
+        g_gpu.fishFailed = !g_gpu.fishReady;
+        if (!g_gpu.fishReady) return;
+    }
+    ++g_gpu.fishFrame;
+    if (!ensureFishDepth(sd.Width, sd.Height)) {
+        return;
+    }
+    const float fl = std::sqrt(cam.r3[0] * cam.r3[0] + cam.r3[1] * cam.r3[1] + cam.r3[2] * cam.r3[2]);
+    const float fwd[3] = { cam.r3[0] / fl, cam.r3[1] / fl, cam.r3[2] / fl };
+    const float surfaceZ = cam.pos[2] + (std::max)(0.0f, v.cameraDepth);
+    const std::uint32_t frame = g_gpu.fishRing++;
+    const UINT ring = frame % kFishSlots;
+    const UINT64 probeBytes = static_cast<UINT64>(Fauna::kMaxProbes) * 16;
+    // land probes drawn kProbeLag frames ago (their slot is reused below, so read it first)
+    {
+        const UINT old = (frame + kFishSlots - kProbeLag) % kFishSlots;
+        if (g_gpu.probeTag[old] && frame - g_gpu.probeTag[old] >= kProbeLag && g_gpu.probeCount[old] > 0) {
+            float results[Fauna::kMaxProbes * 4];
+            std::memcpy(results, g_gpu.readbackMapped + old * probeBytes, sizeof(float) * 4 * g_gpu.probeCount[old]);
+            Fauna::readProbes(results, g_gpu.probeCount[old], g_gpu.probeTag[old]);
+        }
+        g_gpu.probeTag[ring] = 0;
+    }
+    auto* instances = reinterpret_cast<Fauna::Instance*>(g_gpu.fishMapped) + static_cast<size_t>(ring) * Fauna::kMaxFish;
+    const int count = Fauna::update(cam.pos, surfaceZ, fwd, dt, v.fauna, instances, Fauna::kMaxFish);
+    if (count <= 0) {
+        return;
+    }
+    const std::uint32_t tag = (frame & 0xFFFFFF) ? (frame & 0xFFFFFF) : 1;
+    const int probes = Fauna::buildProbes(reinterpret_cast<float*>(g_gpu.probeMapped + ring * probeBytes),
+                                          Fauna::kMaxProbes, tag);
+    float constants[kFishConstants];
+    std::memcpy(constants, waterConstants, sizeof(float) * kNumConstants);
+    const auto offset = [&](const float* row) {
+        return static_cast<float>(static_cast<double>(row[0]) * cam.pos[0] + static_cast<double>(row[1]) * cam.pos[1] +
+                                  static_cast<double>(row[2]) * cam.pos[2] + row[3]);
+    };
+    const float k0 = offset(cam.r0), k1 = offset(cam.r1), k3 = offset(cam.r3);
+    const float extra[8] = { Fauna::config().brightness, Fauna::config().shimmer, static_cast<float>(tag), 0.0f,
+                             k0, k1, k3, 0.0f };
+    std::memcpy(constants + kNumConstants, extra, sizeof(extra));
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        char line[200];
+        std::snprintf(line, sizeof(line), "[fauna] drawing %d fish; camera offsets %.4f %.4f %.4f (expected ~0)", count,
+                      k0, k1, k3);
+        g_logger->info(line);
+    }
+
+    const UINT base = kRing + slot * kFishTable;
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu = g_gpu.srvHeap->GetCPUDescriptorHandleForHeapStart();
+    cpu.ptr += static_cast<SIZE_T>(base) * g_gpu.srvStride;
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu = g_gpu.srvHeap->GetGPUDescriptorHandleForHeapStart();
+    gpu.ptr += static_cast<UINT64>(base) * g_gpu.srvStride;
+    D3D12_SHADER_RESOURCE_VIEW_DESC ds{};
+    ds.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+    ds.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    ds.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    ds.Texture2D.MipLevels = 1;
+    g_gpu.device->CreateShaderResourceView(depth, &ds, cpu);
+    D3D12_SHADER_RESOURCE_VIEW_DESC fs{};
+    fs.Format = DXGI_FORMAT_UNKNOWN;
+    fs.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    fs.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    fs.Buffer.FirstElement = static_cast<UINT64>(ring) * Fauna::kMaxFish;
+    fs.Buffer.NumElements = static_cast<UINT>(count);
+    fs.Buffer.StructureByteStride = sizeof(Fauna::Instance);
+    cpu.ptr += g_gpu.srvStride;
+    g_gpu.device->CreateShaderResourceView(g_gpu.fishUpload, &fs, cpu);
+    D3D12_SHADER_RESOURCE_VIEW_DESC ps{};
+    ps.Format = DXGI_FORMAT_UNKNOWN;
+    ps.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    ps.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    ps.Buffer.FirstElement = static_cast<UINT64>(ring) * Fauna::kMaxProbes;
+    ps.Buffer.NumElements = Fauna::kMaxProbes;
+    ps.Buffer.StructureByteStride = 16;
+    cpu.ptr += g_gpu.srvStride;
+    g_gpu.device->CreateShaderResourceView(g_gpu.probeUpload, &ps, cpu);
+    D3D12_UNORDERED_ACCESS_VIEW_DESC us{};
+    us.Format = DXGI_FORMAT_UNKNOWN;
+    us.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    us.Buffer.NumElements = Fauna::kMaxProbes;
+    us.Buffer.StructureByteStride = 16;
+    cpu.ptr += g_gpu.srvStride;
+    g_gpu.device->CreateUnorderedAccessView(g_gpu.probeResults, nullptr, &us, cpu);
+
+    const D3D12_CPU_DESCRIPTOR_HANDLE dsv = g_gpu.dsvHeap->GetCPUDescriptorHandleForHeapStart();
+    cl->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, 0, nullptr);
+    cl->SetPipelineState(g_gpu.fishPso);
+    cl->SetGraphicsRootSignature(g_gpu.fishRoot);
+    cl->SetGraphicsRoot32BitConstants(0, kFishConstants, constants, 0);
+    cl->SetGraphicsRootDescriptorTable(1, gpu);
+    cl->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+    cl->DrawInstanced(kFishVerts, static_cast<UINT>(count), 0, 0);
+
+    if (probes > 0) {
+        transition(cl, g_gpu.probeResults, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        cl->SetPipelineState(g_gpu.probePso);
+        cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
+        cl->DrawInstanced(static_cast<UINT>(probes), 1, 0, 0);
+        transition(cl, g_gpu.probeResults, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cl->CopyBufferRegion(g_gpu.probeReadback, ring * probeBytes, g_gpu.probeResults, 0, probes * 16ull);
+        transition(cl, g_gpu.probeResults, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        g_gpu.probeTag[ring] = tag;
+        g_gpu.probeCount[ring] = probes;
+    }
 }
 
 bool checkFormats(ID3D12Resource* scene, ID3D12Resource* depth, D3D12_RESOURCE_DESC& sceneDesc)
@@ -1030,6 +1570,7 @@ void drawWater(void* ctx, void* res)
     cl->RSSetScissorRects(1, &sc);
     cl->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
     cl->DrawInstanced(3, 1, 0, 0);
+    drawFish(cl, depth, rtv, sd, slot, constants, cam, v);
     transition(cl, scene, D3D12_RESOURCE_STATE_RENDER_TARGET, kSceneState);
     restore(cl, *state);
     t_ours = false;
