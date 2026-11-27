@@ -7,10 +7,15 @@ Layout (Data/ at the ZIP root, as Vortex expects):
   Data/SFSE/Plugins/PlayerDiving.ini.example
   README_PlayerDiving.txt
 
-Every file must equal the game's copy (the tested build); --allow-untested skips that check.
-Writes <out>/PlayerDiving_<version>_<date>.zip plus .zip.sha256 and .validation.json.
+--layout creations writes the same files with the game's Data folder as the ZIP root (no Data/ prefix), named
+..._Creations_PC.zip, as ScreenSFSE's release ZIP (an SFSE mod cannot be a real Creation; this is the manual layout).
+--layout both writes both ZIPs.
 
-Usage: python tools/package_vortex.py --version 0.1 [--out DIR] [--example-ini] [--allow-untested]
+Every file must equal the game's copy (the tested build); --allow-untested skips that check.
+Writes <out>/PlayerDiving_<version>_<date>[_Vortex|_Creations_PC].zip plus .zip.sha256 and .validation.json.
+
+Usage: python tools/package_vortex.py --version 0.1 [--layout vortex|creations|both] [--out DIR] [--example-ini]
+       [--allow-untested]
 """
 import argparse
 import datetime
@@ -60,6 +65,7 @@ def main():
     ap.add_argument('--out', type=Path, default=DEFAULT_OUT)
     ap.add_argument('--example-ini', action='store_true', help='ship the repo example as PlayerDiving.ini')
     ap.add_argument('--allow-untested', action='store_true')
+    ap.add_argument('--layout', choices=('vortex', 'creations', 'both'), default='vortex')
     a = ap.parse_args()
 
     files, ini = collect(not a.allow_untested, a.example_ini)
@@ -70,8 +76,20 @@ def main():
     files['README_PlayerDiving.txt'] = README.format(
         version=a.version, date=now.strftime('%Y-%m-%d'), commit=commit).replace('\n', '\r\n').encode()
 
-    name = f'PlayerDiving_{a.version}_{now.strftime("%Y-%m-%d_%H%M%S")}'
+    stamp = now.strftime("%Y-%m-%d_%H%M%S")
     a.out.mkdir(parents=True, exist_ok=True)
+    layouts = ('vortex', 'creations') if a.layout == 'both' else (a.layout,)
+    for layout in layouts:
+        if layout == 'creations':
+            staged = {(p[len('Data/'):] if p.startswith('Data/') else p): b for p, b in files.items()}
+            suffix = '_Creations_PC'
+        else:
+            staged = files
+            suffix = '_Vortex' if a.layout == 'both' else ''
+        write(a, f'PlayerDiving_{a.version}_{stamp}{suffix}', staged, commit, ini, layout)
+
+
+def write(a, name, files, commit, ini, layout):
     archive = a.out / (name + '.zip')
     with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for path in sorted(files):
@@ -82,7 +100,7 @@ def main():
     (a.out / (name + '.zip.sha256')).write_text(f'{SHA(data)}  {archive.name}\n')
     report = {
         'archive': archive.name, 'version': a.version, 'commit': commit, 'sha256': SHA(data), 'bytes': len(data),
-        'files': len(files), 'tested_build_matches_game': not a.allow_untested,
+        'layout': layout, 'files': len(files), 'tested_build_matches_game': not a.allow_untested,
         'ini_from': str(ini), 'file_hashes': {p: SHA(files[p]) for p in sorted(files)},
     }
     (a.out / (name + '.validation.json')).write_text(json.dumps(report, indent=2) + '\n')
