@@ -214,7 +214,8 @@ Starfield 1.16.244, 2560x1600, no upscaler (TAA), DLSS Streamline loaded (comman
   and the game recreates scene 1f + depth 29 at the render size (log: 2560x1600, 2560x1440, 1920x1200, 1704x1064,
   1704x960, 1588x992), so drawing over the whole texture stays aligned. Two scene buffers alternate per frame.
   Modes tried (user recollection): DLSS and FSR2, plus dynamic resolution; frame generation also fine (user,
-  2026-11-26). XeSS and jitter untested.
+  2026-11-26); XeSS fine too. Jitter not examined (no visible artefact reported).
+- Saving and loading a game while underwater works (user, 2026-11-26).
 
 ## Camera and planet time for the water shader (2026-11-16)
 
