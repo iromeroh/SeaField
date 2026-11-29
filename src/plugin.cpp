@@ -1,5 +1,7 @@
 #include "logger.h"
 #include "camera_hook.h"
+#include "benthos.h"
+#include "drifters.h"
 #include "fauna.h"
 #include "render_fx.h"
 #include "render_probe.h"
@@ -26,6 +28,8 @@ UnderwaterFx::Config g_fxConfig;
 bool g_renderProbe = false;   // research: render-graph probe (water shader S0)
 RenderFx::Config g_shaderConfig;
 Fauna::Config g_faunaConfig;
+Drifters::Config g_drifterConfig;
+Benthos::Config g_benthosConfig;
 
 std::string trimCopy(std::string value)
 {
@@ -104,6 +108,7 @@ void applyUnderwaterKey(const std::string& key, const std::string& value)
     if (key == "enabled") c.enabled = parseBool(value);
     else if (key == "diagnostics") c.diagnostics = parseBool(value);
     else if (key == "start_depth") c.startDepth = parseFloat(value, c.startDepth, 0.0f, 20.0f);
+    else if (key == "oxygen_bar") c.oxygenBar = parseBool(value);
     else if (key == "adaptation") c.adaptation = parseFloat(value, c.adaptation, 0.0f, 1.0f);
     else if (key == "tint_amount") c.tintAmount = parseFloat(value, c.tintAmount, 0.0f, 1.0f);
     else if (key == "brightness_floor") c.brightnessFloor = parseFloat(value, c.brightnessFloor, 0.0f, 1.0f);
@@ -170,6 +175,7 @@ void applyShaderKey(const std::string& key, const std::string& value)
         else if (key == "distance_scale") c.distanceScale = std::stof(value);
         else if (key == "surface_brightness") c.surfaceBrightness = std::stof(value);
         else if (key == "surface_blend") c.surfaceBlend = std::stof(value);
+        else if (key == "refraction") c.refraction = std::stof(value);
         else if (key == "shafts") c.shafts = std::stof(value);
         else if (key == "shaft_scale") c.shaftScale = std::stof(value);
         else if (key == "glint") c.glint = std::stof(value);
@@ -200,6 +206,50 @@ void applyFaunaKey(const std::string& key, const std::string& value)
         else g_logger.warn("Unknown [Fauna] key '" + key + "'.");
     } catch (const std::exception&) {
         g_logger.warn("Invalid [Fauna] value for '" + key + "': '" + value + "'.");
+    }
+}
+
+void applyDrifterKey(const std::string& key, const std::string& value)
+{
+    Drifters::Config& c = g_drifterConfig;
+    try {
+        if (key == "enabled") c.enabled = parseBool(value);
+        else if (key == "count") c.count = std::stoi(value);
+        else if (key == "size") c.size = std::stof(value);
+        else if (key == "speed") c.speed = std::stof(value);
+        else if (key == "glow") c.glow = std::stof(value);
+        else if (key == "brightness") c.brightness = std::stof(value);
+        else if (key == "spawn_distance") c.spawnDistance = std::stof(value);
+        else g_logger.warn("Unknown [Jellies] key '" + key + "'.");
+    } catch (const std::exception&) {
+        g_logger.warn("Invalid [Jellies] value for '" + key + "': '" + value + "'.");
+    }
+}
+
+void applyBenthosKey(const std::string& key, const std::string& value)
+{
+    Benthos::Config& c = g_benthosConfig;
+    try {
+        if (key == "enabled") c.enabled = parseBool(value);
+        else if (key == "count") c.count = std::stoi(value);
+        else if (key == "size") c.size = std::stof(value);
+        else if (key == "hide_distance") c.hideDistance = std::stof(value);
+        else if (key == "glow") c.glow = std::stof(value);
+        else if (key == "brightness") c.brightness = std::stof(value);
+        else if (key == "skip_planets") {   // comma-separated planet form IDs (hex)
+            c.skipPlanets.clear();
+            std::size_t at = 0;
+            while (at < value.size()) {
+                const std::size_t comma = value.find(',', at);
+                const std::string item = trimCopy(value.substr(at, comma == std::string::npos ? std::string::npos : comma - at));
+                if (!item.empty()) c.skipPlanets.push_back(static_cast<std::uint32_t>(std::stoul(item, nullptr, 16)));
+                if (comma == std::string::npos) break;
+                at = comma + 1;
+            }
+        }
+        else g_logger.warn("Unknown [Seabed] key '" + key + "'.");
+    } catch (const std::exception&) {
+        g_logger.warn("Invalid [Seabed] value for '" + key + "': '" + value + "'.");
     }
 }
 
@@ -236,6 +286,10 @@ void applyIniConfig()
             applyShaderKey(key, value);
         } else if (section == "fauna") {
             applyFaunaKey(key, value);
+        } else if (section == "jellies") {
+            applyDrifterKey(key, value);
+        } else if (section == "seabed") {
+            applyBenthosKey(key, value);
         }
     }
 }
@@ -272,6 +326,8 @@ extern "C" __declspec(dllexport) bool SFSEPlugin_Load(const SFSEInterface* sfse)
         CameraHook::install(sfse, g_logger);
         UnderwaterFx::install(sfse, g_logger, g_fxConfig);
         Fauna::configure(g_faunaConfig);
+        Drifters::configure(g_drifterConfig);
+        Benthos::configure(g_benthosConfig);
         RenderFx::install(g_logger, g_shaderConfig);
         if (g_renderProbe) {
             RenderProbe::install(g_logger);

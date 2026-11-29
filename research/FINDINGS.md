@@ -156,6 +156,11 @@ ID 421769 at +0x00, 421771 at +0x10. The probe now reads ID 938081 and checks bo
   Vanilla AbPerkAquaboy (SPEL 0xE36FB) = AbWaterbreathing (MGEF 0xE36FA) magnitude 1.
 - Condition function 682 = WornHasKeyword (as FO4); ArmorTypeSpacesuitHelmet = KYWD 0x23C7C1 (vanilla even has
   ma_Spacesuit_Diver_01_Helmet). PD_HelmetAir = Aquaboy's effect + CTDA WornHasKeyword(helmet) == 1 on the subject.
+- Oxygen bar (2026-11-27): AVIF Oxygen 0x2D5. CommonLibSF's ActorValueOwner virtual calls on the player faulted
+  (caught by SEH) in 1.16.244. Papyrus natives instead (registration sites found by the name strings):
+  ObjectReference.GetValue 0x142073730 = ID 118329 `float (vm, stack, ref, av)`, GetBaseValue 0x142070770 =
+  ID 118296, DamageValue 0x14206B300 = ID 118265 `void (vm, stack, ref, av, float amount)` (5th argument on the
+  stack, |amount| taken), all callable with vm = null, stack = 0.
 
 ## Third-person camera water clamp (2026-11-15)
 

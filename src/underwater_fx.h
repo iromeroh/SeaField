@@ -45,6 +45,7 @@ struct Config
     float tintAmount{ 0.5f };       // tint blend at total light loss
     float brightnessFloor{ 0.04f }; // never darker than this (keeps abyssal dives playable)
     float fadePerSecond{ 20.0f };    // how fast the effect fades in/out when the camera crosses the surface
+    bool oxygenBar{ true };          // the HUD oxygen bar shows the breath left underwater (no helmet)
     std::uint32_t fallbackImod{ 0x00194259 };   // Pitch_Black_Imod, used only without PlayerDiving.esm
     WaterProfile fallback{};        // unknown water forms (Jerlov type II ocean)
     std::vector<WaterProfile> profiles;   // INI overrides

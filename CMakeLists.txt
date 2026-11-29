@@ -30,6 +30,8 @@ set(COMMONLIB_RE_SOURCES
 set(PLUGIN_SOURCES
     src/camera_hook.cpp
     src/commonlib_rex_log.cpp
+    src/benthos.cpp
+    src/drifters.cpp
     src/fauna.cpp
     src/planet_life.cpp
     src/logger.cpp

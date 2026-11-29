@@ -33,6 +33,7 @@ struct Config
     float waveSpeed{ 1.0f };          // surface wave speed multiplier
     float waveChop{ 0.35f };          // how steeply the waves tilt the surface in calm weather
     float windEffect{ 1.0f };         // 0..1: how much the weather's wind grows, speeds and steepens the waves
+    float refraction{ 1.0f };         // what is above the surface, seen from below, wavers with the waves (0 = off)
 };
 
 // Main thread, every frame: the water state from UnderwaterFx.
@@ -48,6 +49,7 @@ struct WaterView
     float wind{ -1.0f };         // 0..1 weather wind strength, < 0 unknown
     float windDir[2]{ 1.0f, 0.0f };   // world xy direction the wind blows towards
     float fauna{ -1.0f };        // the planet's fauna level 0..1 (planet_life.h), < 0 unknown
+    std::uint32_t planet{ 0 };   // the planet's form ID: seeds its endemic species (life_common.h)
 };
 
 bool install(Logger& logger, const Config& config);

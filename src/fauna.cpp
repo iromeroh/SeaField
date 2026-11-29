@@ -1,4 +1,5 @@
 #include "fauna.h"
+#include "life_common.h"
 
 #include <algorithm>
 #include <cmath>
@@ -13,28 +14,10 @@ Fauna::Config g_cfg;
 
 constexpr float kPi = 3.14159265f;
 
-struct Rng
-{
-    std::uint32_t s = 0x9E3779B9u;
-    float next()   // 0..1
-    {
-        s ^= s << 13;
-        s ^= s >> 17;
-        s ^= s << 5;
-        return static_cast<float>(s >> 8) * (1.0f / 16777216.0f);
-    }
-    float range(float a, float b) { return a + (b - a) * next(); }
-};
+using Life::Rng;
+using Life::hsv;
 Rng g_rng;
-
-void hsv(float h, float s, float v, float out[3])
-{
-    h = h - std::floor(h);
-    for (int c = 0; c < 3; ++c) {
-        const float k = std::fmod(5.0f - 2.0f * c + h * 6.0f, 6.0f);   // r: 5, g: 3, b: 1
-        out[c] = v - v * s * (std::max)(0.0f, (std::min)({ k, 4.0f - k, 1.0f }));
-    }
-}
+std::uint32_t g_world = 0xFFFFFFFFu;   // planet the shoals were made for
 
 struct Species
 {
@@ -47,7 +30,7 @@ struct Species
     float cruise = 0.8f;   // m/s
     float back[3]{};
     float belly[3]{};
-    int count = 20;
+    float most = 20.0f;    // largest shoal this species forms
 };
 
 struct Fish
@@ -72,6 +55,7 @@ enum class Mode { Cruise, Mill, Ball, Split, Hover };
 struct Shoal
 {
     Species sp;
+    int species = 0;        // index in the planet's fish catalogue
     float anchor[3]{};
     float heading = 0.0f;   // radians, world xy
     float panic = 0.0f;     // seconds left
@@ -107,9 +91,10 @@ std::vector<Shoal> g_shoals;
 ULONGLONG g_lastTick = 0;
 float g_camera[3]{};   // camera position of the latest update (probes are camera-relative)
 
-Species makeSpecies()
+// Species `index` of the planet's fish: always the same animal (life_common.h "endemic species").
+Species makeSpecies(int index)
 {
-    Rng& r = g_rng;
+    Rng r = Life::speciesRng(Life::kFishGroup, index);
     Species s;
     s.length = std::exp(r.range(std::log(0.07f), std::log(0.45f))) * g_cfg.size;
     s.height = r.next() < 0.15f ? r.range(0.5f, 0.7f) : r.range(0.16f, 0.42f);   // some disc-shaped oddities
@@ -126,9 +111,7 @@ Species makeSpecies()
     // shoal size: log-uniform from a lone fish up to the largest shoal this size of fish forms (small fish up to
     // kMaxShoal, the biggest about 6), so singles and pairs are common and huge shoals rare
     const float t = std::clamp((base - 0.07f) / 0.38f, 0.0f, 1.0f);
-    const float most = std::exp(std::log(static_cast<float>(Fauna::kMaxShoal)) * (1.0f - t) + std::log(6.0f) * t);
-    const float n = std::floor(std::exp(r.next() * std::log(most + 1.0f))) * g_cfg.density;
-    s.count = std::clamp(static_cast<int>(n + 0.5f), 1, Fauna::kMaxShoal);
+    s.most = std::exp(std::log(static_cast<float>(Fauna::kMaxShoal)) * (1.0f - t) + std::log(6.0f) * t);
     s.cruise = (0.35f + 2.2f * s.length) * g_cfg.speed;
     return s;
 }
@@ -144,7 +127,10 @@ int totalFish()
 void spawn(Shoal& shoal, const float cam[3], float surfaceZ, const float fwd[3], bool hidden)
 {
     Rng& r = g_rng;
-    shoal.sp = makeSpecies();
+    shoal.species = Life::pickSpecies(r, Life::catalogueSize(Life::kFishGroup, 4, 10));
+    shoal.sp = makeSpecies(shoal.species);
+    const float shoalSize = std::floor(std::exp(r.next() * std::log(shoal.sp.most + 1.0f))) * g_cfg.density;
+    const int wanted = std::clamp(static_cast<int>(shoalSize + 0.5f), 1, Fauna::kMaxShoal);
     shoal.seed = r.next();
     shoal.panic = 0.0f;
     shoal.avoid = 0.0f;
@@ -175,7 +161,7 @@ void spawn(Shoal& shoal, const float cam[3], float surfaceZ, const float fwd[3],
     shoal.heading = r.range(0.0f, 2.0f * kPi);
 
     const int room = Fauna::kMaxFish - (totalFish() - static_cast<int>(shoal.fish.size()));
-    const int count = (std::max)(0, (std::min)(shoal.sp.count, room));
+    const int count = (std::max)(0, (std::min)(wanted, room));
     shoal.fish.assign(count, Fish{});
     const float radius = 1.2f * shoal.sp.length * std::cbrt(static_cast<float>(count));
     for (Fish& f : shoal.fish) {
@@ -423,9 +409,11 @@ int Fauna::update(const float camPos[3], float surfaceZ, const float forward[3],
         return 0;
     }
     const ULONGLONG now = GetTickCount64();
-    const bool fresh = now - g_lastTick > 3000 || g_shoals.size() != static_cast<size_t>(target);
+    const bool fresh = now - g_lastTick > 3000 || g_shoals.size() != static_cast<size_t>(target) ||
+                       g_world != Life::worldSeed();
     g_lastTick = now;
-    if (fresh) {   // a new dive (or a load, or another planet): new species around the diver, some already in view
+    g_world = Life::worldSeed();
+    if (fresh) {   // a new dive (or a load, or another planet): shoals around the diver, some already in view
         g_shoals.assign(target, Shoal{});
         for (Shoal& s : g_shoals) spawn(s, camPos, surfaceZ, forward, false);
         dt = 0.0f;

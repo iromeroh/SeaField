@@ -42,6 +42,9 @@ diagnostics = true
 start_depth = 0.05
 ; how fast the look switches on/off when the camera crosses the surface (per second; 20 = instantly)
 fade_per_second = 20.0
+; true / false: without a helmet, the HUD oxygen bar shows the breath you have left underwater; when it runs out
+; you start drowning (the game's own damage). It refills after surfacing, as after a sprint
+oxygen_bar = true
 
 ; --- whole-screen tint (depth) ---
 ; 0..1: how much of the darkening with depth you see. 1 = your eyes fully adapt (only the colour shifts),
@@ -97,6 +100,9 @@ max_distance = 400
 surface_brightness = 3.0
 ; 0..1: how much of the game's own (dark) underside of the surface is replaced by ours
 surface_blend = 0.85
+; what is above the surface (piers, ships, the shore) wavers and shimmers with the waves when seen from
+; below, as through water: 0 = off, 1 = normal, 2 = strong
+refraction = 1.0
 ; brightness of the sun's glare through the surface
 glint = 20
 ; --- surface waves seen from below (they follow the weather's wind) ---
@@ -143,3 +149,40 @@ spawn_distance = 26
 shimmer = 1.0
 ; lighting multiplier for the fish
 brightness = 1.0
+
+[Jellies]
+; Jelly-like drifters (our own drawing): translucent pulsing bells trailing tentacles, glowing more at night and in
+; deep water; some carry rainbow comb bands. Slow and unafraid: you can swim right up to them.
+; Only on living planets when [Fauna] living_planets_only = true. true / false
+enabled = true
+; how many jellies drift around you at once on the liveliest worlds (0..32)
+count = 14
+; bell size multiplier
+size = 1.0
+; pulse rate multiplier
+speed = 1.0
+; bioluminescence multiplier (0 = no glow)
+glow = 1.0
+; lighting multiplier
+brightness = 1.0
+; metres: where new jellies appear (they fade in; in clear water farther out, where the water hides them)
+spawn_distance = 22
+
+[Seabed]
+; Life on the seabed (our own drawing): anemone-like polyps and sea pens that pull into the sand when you come
+; close and come out again after you leave, starfish and sea cucumbers creeping slowly. They appear where the
+; seabed is in view and then stay put while you are around. Only on living planets as above. true / false
+enabled = true
+; how many seabed beings are kept around you on the liveliest worlds (0..192)
+count = 120
+; size multiplier
+size = 1.0
+; metres: polyps and sea pens closer than this to you pull into the sand (their neighbours follow)
+hide_distance = 3.0
+; glow of tentacle tips and sea pens, mostly at night and in deep water (0 = none)
+glow = 1.0
+; lighting multiplier
+brightness = 1.0
+; planets without seabed life, as planet form IDs (hex, comma-separated; empty = none). Rough seas there draw their
+; waves where the seabed should be. Default: Volii Alpha (Neon's planet)
+skip_planets = 0005E3A5

@@ -1,6 +1,9 @@
 #include "render_fx.h"
 
+#include "benthos.h"
+#include "drifters.h"
 #include "fauna.h"
+#include "life_common.h"
 
 #include "RE/N/NiAVObject.h"
 #include "RE/P/PlayerCamera.h"
@@ -29,10 +32,13 @@ constexpr std::size_t kExecuteSlot = 7;
 constexpr int kSceneSlot = 2;
 constexpr int kDepthSlot = 6;
 constexpr UINT kRing = 64;
-constexpr UINT kFishConstants = 56;   // the water's 48 + fishParams + camOffset
+constexpr UINT kFishConstants = 60;   // the water's 48 + fishParams + camOffset + lifeParams
 constexpr UINT kFishSlots = 8;        // upload ring of fish instance buffers (frames in flight, generously)
 constexpr UINT kFishVerts = 489;      // body 10 x 8 quads (480) + forked tail (6) + dorsal fin (3)
-constexpr UINT kFishTable = 4;        // descriptors per fish draw: depth, fish, probes (SRV), results (UAV)
+constexpr UINT kFishTable = 6;        // per draw: depth, fish, probes, jellies, beings (SRV), results (UAV)
+constexpr UINT kJellyVerts = 2304;    // bell 6 x 16 quads (576) + 24 tentacles x 12 segments (1728)
+constexpr UINT kBeingVerts = 930;     // polyp: column 180 + disc 30 + 24 tentacles x 5 segments (720)
+constexpr int kProbeEntries = Fauna::kMaxProbes + Drifters::kMax + Benthos::kSamples + Benthos::kSnaps;
 constexpr UINT kProbeLag = 4;         // probe results are read this many frames after they were drawn
 constexpr UINT kNumConstants = 48;   // 12 float4, see the shader cbuffer   // descriptor ring (frames in flight x draws per frame, generously)
 constexpr D3D12_RESOURCE_STATES kSceneState =
@@ -605,6 +611,8 @@ CameraData readCamera()
 // Our pipeline
 const char kShader[] = R"(
 Texture2D<float> depthTex : register(t0);
+Texture2D<float3> sceneTex : register(t1);   // a copy of the scene (refraction), when waves.w > 0
+SamplerState linearClamp : register(s0);
 cbuffer Params : register(b0)
 {
     float4 cNear;        // xyz view attenuation c (1/m), w near plane (m)
@@ -618,7 +626,7 @@ cbuffer Params : register(b0)
     float4 misc;         // x max distance, y time (s), z shafts 0..1, w shaft frequency (1/m)
     float4 camScreen;    // xy camera world xy (wrapped), z width, w height
     float4 misc2;        // x surface blend 0..1, y camera ok (0/1), z wave steepness, w wave speed
-    float4 waves;        // x wave frequency multiplier, yz wind direction (world xy), w unused
+    float4 waves;        // x wave frequency multiplier, yz wind direction (world xy), w refraction strength (0 = off)
 };
 
 float4 VS(uint id : SV_VertexID) : SV_Position
@@ -753,10 +761,33 @@ PSOut PS(float4 pos : SV_Position)
         float sparkle = focus(hit, 1.3, misc.y) * 0.8;         // wave-focused bright filaments
         float3 sky = surfGlint.xyz * (1 + rim + sparkle);
         float3 mirror = inscDepth.xyz * (0.45 + 0.4 * sparkle);
-        float3 surf = lerp(mirror, sky, win) + glint;
         float blend = misc2.x;
-        add += surf * t * blend;
-        mult = t * (1 - blend);
+        if (waves.w > 0)
+        {
+            // refraction: what is above the surface shows through the tilted wave patch displaced (the copy of the
+            // scene read at an offset along the patch's tilt, as it lies on screen), the colours split a little;
+            // inside Snell's window, geometry above the water (finite depth there) replaces the flat sky colour
+            float3 sx = normalize(row0.xyz), sy = normalize(row1.xyz);
+            float3 tilt = n - float3(0, 0, 1);
+            float2 off = float2(dot(tilt, sx), -dot(tilt, sy)) * waves.w * 0.08;
+            float2 uv = pos.xy / camScreen.zw;
+            float2 uvR = clamp(uv + off, 0.001, 0.999);
+            float3 refr = float3(sceneTex.SampleLevel(linearClamp, uvR, 0).r,
+                                 sceneTex.SampleLevel(linearClamp, clamp(uv + off * 1.04, 0.001, 0.999), 0).g,
+                                 sceneTex.SampleLevel(linearClamp, clamp(uv + off * 1.08, 0.001, 0.999), 0).b);
+            float rawR = depthTex.Load(int3(uvR * camScreen.zw, 0));
+            float above = rawR > 0 && cNear.w / rawR < misc.x * 0.9 ? 1 : 0;   // geometry there, not the sky
+            sky = lerp(sky, refr * (1 + rim + sparkle * 0.3), above);
+            float3 surf = lerp(mirror, sky, win) + glint;
+            add += surf * t * blend + refr * t * (1 - blend);
+            mult = 0;
+        }
+        else
+        {
+            float3 surf = lerp(mirror, sky, win) + glint;
+            add += surf * t * blend;
+            mult = t * (1 - blend);
+        }
     }
 
     mult = lerp(1.0.xxx, mult, strength);
@@ -781,8 +812,9 @@ cbuffer Params : register(b0)
     float4 cNear;  float4 kdStr;  float4 inscDepth;  float4 sunDay;  float4 surfGlint;
     float4 row0;   float4 row1;   float4 row3;       float4 misc;    float4 camScreen;
     float4 misc2;  float4 waves;
-    float4 fishParams;   // x brightness, y shimmer
+    float4 fishParams;   // x brightness, y shimmer, z probe tag
     float4 camOffset;    // worldToCam rows 0, 1, 3 applied to the camera position (translation part)
+    float4 lifeParams;   // x jelly glow, y seabed glow, z jelly brightness, w seabed brightness
 };
 
 struct VSOut
@@ -794,6 +826,67 @@ struct VSOut
     nointerpolation uint id : TEXCOORD3;
     float fin : TEXCOORD4;
 };
+
+
+// Light reaching a creature is white daylight filtered by the water above it (down = exp(-Kd * depth)): nearly
+// white in the shallows, blue-green deeper. The water colour and the sky colour seen from below only set how bright
+// it is, not its hue, or every creature turns blue-violet even a metre down; the distance haze adds the water colour.
+float3 lightHue(float3 c, float3 down)
+{
+    const float3 lum = float3(0.2126, 0.7152, 0.0722);
+    return down * (dot(c, lum) / max(dot(down, lum), 1e-4));
+}
+// Deep water: daylight fades (down = exp(-Kd * depth)), so life there shows by its own light. 0 above 8 m .. 1 at
+// 38 m below the surface.
+float deepness(float3 wpos) { return saturate((max(inscDepth.w - wpos.z, 0) - 8) / 30); }
+// The water pass adds sunlight shafts along every view ray (kShader); creatures drawn after it must add the same
+// shafts in front of them, or they look clearer than the seabed around them. Same pattern, same constants.
+float hash(float2 p) { return frac(sin(dot(p, float2(127.1, 311.7))) * 43758.5453); }
+float vnoise(float2 p)
+{
+    float2 i = floor(p), f = frac(p);
+    float2 u = f * f * (3 - 2 * f);
+    return lerp(lerp(hash(i), hash(i + float2(1, 0)), u.x), lerp(hash(i + float2(0, 1)), hash(i + float2(1, 1)), u.x), u.y);
+}
+float focus(float2 p, float freq, float t)
+{
+    float2 w = waves.yz;
+    float2 across = float2(-w.y, w.x);
+    float2 swell = w * (0.35 * misc2.w / (0.9 * waves.x));
+    float2 ripple = (w * 0.8 + across * 0.3) * (0.6 * misc2.w / (2.3 * waves.x));
+    float a = vnoise((p - swell * t) * freq);
+    float b = vnoise((p - ripple * t) * freq * 1.7);
+    float r = 1 - abs(a + b - 1);
+    return r * r * r * r;
+}
+float ign(float2 px) { return frac(52.9829189 * frac(dot(px, float2(0.06711056, 0.00583715)))); }
+float3 shaftsTo(float3 wpos, float2 px)
+{
+    float3 sun = sunDay.xyz;
+    if (misc.z <= 0 || sunDay.w <= 0 || sun.z <= 0.05) return 0;
+    float dist = max(length(wpos), 1e-3);
+    float3 d = wpos / dist;
+    float h0 = inscDepth.w;
+    float3 c = cNear.xyz;
+    float3 kd = kdStr.xyz;
+    float span = min(dist, 30.0);
+    float jitter = ign(px);
+    float acc = 0, wsum = 0;
+    [loop] for (int i = 0; i < 16; ++i)
+    {
+        float s = (i + jitter) / 16 * span;
+        float3 p = d * s;
+        float depthP = max(h0 - p.z, 0);
+        float2 entry = camScreen.xy + p.xy + sun.xy * (depthP / sun.z);
+        float w = exp(-dot(c, 0.333.xxx) * s);
+        float sharp = 1 / (1 + depthP * 0.05);
+        acc += (focus(entry, misc.w, misc.y) - 0.2) * sharp * exp(-dot(kd, 0.333.xxx) * depthP) * w;
+        wsum += w;
+    }
+    float beams = wsum > 0 ? acc / wsum : 0;
+    float toward = 0.4 + 0.6 * pow(saturate(dot(d, sun)), 2);
+    return inscDepth.xyz * beams * toward * misc.z * sunDay.w * 6.0 * (1 - exp(-dot(c, 0.333.xxx) * span)) * kdStr.w;
+}
 
 static const uint S = 10;
 static const uint R = 8;
@@ -895,8 +988,8 @@ float4 PS(VSOut i) : SV_Target
         float st = frac(i.u * f.shape.w + f.belly.w * 7);
         albedo *= lerp(1, 0.45, smoothstep(0.35, 0.45, st) * smoothstep(0.75, 0.65, st) * top);
     }
-    float3 ambient = inscDepth.xyz * 0.5 + skyBelow * 0.12 * down * saturate(N.z * 0.5 + 0.5);
-    float3 diffuse = skyBelow * 0.35 * down * saturate(dot(N, sun)) * day;
+    float3 ambient = lightHue(inscDepth.xyz * 0.5 + skyBelow * 0.12 * down * saturate(N.z * 0.5 + 0.5), down);
+    float3 diffuse = lightHue(skyBelow * 0.35 * down, down) * saturate(dot(N, sun)) * day;
     float3 col = albedo * (ambient + diffuse) * fishParams.x;
 
     // iridescent scales: a thin-film hue that shifts with the viewing angle, flashing where the flank mirrors the
@@ -908,17 +1001,676 @@ float4 PS(VSOut i) : SV_Target
     col += film * (skyBelow * down * spec + inscDepth.xyz * pow(1 - ndv, 3) * 0.6) * f.back.w * fishParams.y *
            (i.fin > 0.5 ? 0.3 : 1.0);
 
+    // deep water: most species carry a row of glowing photophores along the lower flank
+    float deep = deepness(i.wpos);
+    if (deep > 0 && i.fin < 0.5 && f.belly.w > 0.35)
+    {
+        float dots = smoothstep(0.22, 0.08, abs(frac(i.u * (8 + 6 * f.belly.w)) - 0.5));
+        float row = smoothstep(0.14, 0.04, abs(top - 0.32)) * step(0.12, i.u) * step(i.u, 0.92);
+        float3 photo = lerp(float3(0.35, 0.85, 1.0), saturate(f.belly.rgb * 1.5), 0.35);
+        col += photo * dots * row * deep * 1.6;
+    }
+
     // the water between the eye and the fish (as the water pass)
     float3 c = cNear.xyz;
     float3 T = exp(-c * d);
     float3 k = c - kd * (i.wpos.z / d);
     float3 scatter = abs(k) > 1e-4 ? c / k * (1 - exp(-k * d)) : c * d;
     float3 fogged = col * T + inscDepth.xyz * scatter;
-    return float4(lerp(col, fogged, kdStr.w), 1);
+    return float4(max(lerp(col, fogged, kdStr.w) + shaftsTo(i.wpos, i.pos.xy), 0), 1);
 }
 
+)"
+R"(
+// ---- shared by jellies and seabed beings ----
+struct Jelly { float4 pos; float4 axis; float4 vel; float4 tint; float4 glow; float4 shape; float4 form; };
+struct Being { float4 pos; float4 up; float4 fwd; float4 colA; float4 colB; float4 shape; };
+StructuredBuffer<Jelly> jellies : register(t3);
+StructuredBuffer<Being> beings : register(t4);
+
+struct LifeOut
+{
+    float4 pos : SV_Position;
+    float3 wpos : TEXCOORD0;
+    float3 n : TEXCOORD1;
+    float2 uv : TEXCOORD2;
+    nointerpolation uint id : TEXCOORD3;
+    nointerpolation uint part : TEXCOORD4;
+    float ao : TEXCOORD5;      // contact shading (1 = open)
+};
+
+float4 clipOf(float3 wr)
+{
+    return float4(dot(row0.xyz, wr) + camOffset.x, dot(row1.xyz, wr) + camOffset.y, cNear.w * length(row3.xyz),
+                  dot(row3.xyz, wr) + camOffset.z);
+}
+// behind the scene by more than tolerance metres (reverse-Z: view z = near / depth)
+bool behindScene(float4 sv, float tolerance)
+{
+    float raw = depthTex.Load(int3(sv.xy, 0));
+    if (raw <= 0) return false;
+    return cNear.w / max(sv.z, 1e-9) > cNear.w / raw + tolerance;
+}
+float3 litBy(float3 N, float3 wpos, float3 albedo)
+{
+    float depthBelow = max(inscDepth.w - wpos.z, 0);
+    float3 down = exp(-kdStr.xyz * depthBelow);
+    float3 sky = surfGlint.xyz;
+    float3 ambient = lightHue(inscDepth.xyz * 0.5 + sky * 0.12 * down * saturate(N.z * 0.5 + 0.5), down);
+    float3 diffuse = lightHue(sky * 0.35 * down, down) * saturate(dot(N, sunDay.xyz)) * sunDay.w;
+    return albedo * (ambient + diffuse);
+}
+float3 fogged(float3 col, float3 wpos)
+{
+    float d = max(length(wpos), 1e-3);
+    float3 c = cNear.xyz;
+    float3 T = exp(-c * d);
+    float3 k = c - kdStr.xyz * (wpos.z / d);
+    float3 sc = abs(k) > 1e-4 ? c / k * (1 - exp(-k * d)) : c * d;
+    return lerp(col, col * T + inscDepth.xyz * sc, kdStr.w);
+}
+float nightGlow() { return 1 - 0.75 * sunDay.w; }
+// bioluminescence: strong at night, and in deep water by day too
+float glowLevel(float3 wpos) { return max(nightGlow(), 0.25 + 0.75 * deepness(wpos)); }
+void basis(float3 up, out float3 s1, out float3 s2)
+{
+    float3 ref = abs(up.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0);
+    s1 = normalize(cross(up, ref));
+    s2 = cross(up, s1);
+}
+// a ribbon's sideways direction: across its tangent, facing the camera
+float3 ribbonSide(float3 wr, float3 tangent)
+{
+    float3 sd = cross(tangent, normalize(wr));
+    float l = length(sd);
+    return l > 1e-5 ? sd / l : float3(0, 0, 1);
+}
+LifeOut degenerate(uint iid)
+{
+    LifeOut o;
+    o.pos = float4(0, 0, 0, 1);
+    o.wpos = 0;
+    o.n = float3(0, 0, 1);
+    o.uv = 0;
+    o.id = iid;
+    o.part = 0;
+    o.ao = 1;
+    return o;
+}
+float hash2(float2 p) { return frac(sin(dot(p, float2(12.9898, 78.233))) * 43758.5453); }
+)"
+R"(
+// ---- jellies (src/drifters.cpp): blended, premultiplied; body plans as drifters.h Plan ----
+static const uint JB_R = 6;
+static const uint JB_S = 16;
+static const uint JBELL = JB_R * JB_S * 6;
+static const uint JT_M = 12;
+
+float pulseC(float ph, float duty)
+{
+    ph = frac(ph);
+    return (duty > 0 && ph < duty) ? sin(3.14159 * ph / duty) : 0;
+}
+
+// a point of the bell surface relative to the bell top: u 0 top .. 1 rim, th around the axis, c contraction
+float3 bellAt(Jelly j, uint plan, float u, float th, float c, float3 up, float3 s1, float3 s2)
+{
+    float R = j.pos.w, H = j.shape.x * R, t = misc.y, seed = frac(j.shape.w), det = j.form.w;
+    float3 radial = s1 * cos(th) + s2 * sin(th);
+    float a = u * 1.5708;
+    float rho = R * sin(a), z = H * cos(a) - H;
+    if (plan == 0)   // classic bell: a rim wavy with the tentacles
+        rho *= 1 + 0.04 * sin(th * max(j.shape.y, 4)) * u;
+    else if (plan == 1)   // phantom: a broad rim undulating slowly
+        rho *= 1 + 0.06 * sin(th * 3 + t * 0.4) * u * u;
+    else if (plan == 2)   // bag: past the equator (the opening narrows), shifting folds, a cinching irregular mouth
+    {
+        a = u * 1.95;
+        rho = R * sin(a);
+        z = (H * cos(a) - H) / 1.37;
+        rho *= 1 + 0.07 * sin(th * 5 + det * 20 + t * 0.25 + u * 3) * u;
+        float w = smoothstep(0.7, 1.0, u);
+        float cinch = 0.5 + 0.5 * sin(t * 0.15 + det * 30);
+        rho *= 1 - w * (0.3 * cinch + 0.12 * (sin(th * 2 + det * 9) + sin(th * 3 + t * 0.2)));
+    }
+    else if (plan == 3)   // crown: the centre raised above a groove, a scalloped rim
+    {
+        z += H * 0.35 * smoothstep(0.6, 0.42, u);
+        rho *= 1 + 0.09 * abs(sin(th * max(j.shape.y, 4) * 0.5)) * smoothstep(0.7, 1.0, u);
+    }
+    else if (plan == 4)   // box: rounded top, straight sides, a square cross-section (corners at 45 degrees)
+    {
+        rho = R * sqrt(saturate(u * 3)) * (1 - 0.08 * u);
+        z = -H * u;
+        rho *= lerp(1, 0.82 / max(abs(cos(th)), abs(sin(th))), 0.8);
+    }
+    else if (plan == 5)   // cauliflower: a thick cap, lobed underneath
+        rho *= 1 + 0.05 * sin(th * 8) * u;
+    else if (plan == 7)   // comb jelly: a closed oval, two broad lobes at the mouth end
+    {
+        a = u * 3.14159;
+        float lw = smoothstep(0.55, 1.0, u);
+        float lobe = cos(th) * cos(th);
+        rho = R * (sin(a) * (1 - 0.3 * lw) + 0.55 * lw * lobe * (1 - 0.5 * lw) * (1 + 0.1 * sin(t * 2 + seed * 9)));
+        z = H * cos(a) - H;
+    }
+    if (plan != 7)
+    {
+        rho *= 1 - 0.22 * c * u;
+        z *= 1 + 0.12 * c;
+    }
+    return radial * rho + up * z;
+}
+
+float3 bellNormal(Jelly j, uint plan, float u, float th, float c, float3 up, float3 s1, float3 s2, float3 p)
+{
+    float u0 = max(u, 0.03);
+    float3 a = bellAt(j, plan, u0, th, c, up, s1, s2);
+    float3 du = bellAt(j, plan, u0 + 0.01, th, c, up, s1, s2) - a;
+    float3 dt = bellAt(j, plan, u0, th + 0.02, c, up, s1, s2) - a;
+    float3 n = cross(du, dt);
+    float l = length(n);
+    if (l < 1e-9) return up;
+    n /= l;
+    return dot(n, p + up * j.shape.x * j.pos.w * 0.7) < 0 ? -n : n;
+}
+
+// siphonophore stem, s 0 (behind the last swimming bell) .. 1 (the far end): bends with the travel and the current
+float3 stemAt(Jelly j, float s, float3 up, float3 s1, float3 s2)
+{
+    float R = j.pos.w, L = j.shape.z * R, t = misc.y, seed = frac(j.shape.w);
+    float3 start = -up * (j.form.w * 1.7 * R);
+    return start - up * L * s - j.vel.xyz * L * s * s * 1.5 +
+           (s1 * sin(t * 0.7 - s * 5 + seed * 9) + s2 * cos(t * 0.5 - s * 4 + seed * 5)) * 0.05 * L * s;
+}
+
+// tentacle / arm / curtain / stem point; width (m), side: a fixed ribbon direction (0: facing the camera); part:
+// 1 tentacle, 2 siphonophore cluster, 3 phantom curtain, 4 cauliflower arm
+float3 tentacleAt(Jelly j, uint plan, uint t, float s, float c, float3 up, float3 s1, float3 s2,
+                  out float width, out float3 side, out uint part)
+{
+    float R = j.pos.w, H = j.shape.x * R, Lt = j.shape.z * R, n = max(j.shape.y, 1), tm = misc.y;
+    float seed = frac(j.shape.w), ph = j.form.y, duty = j.form.z;
+    float3 vel = j.vel.xyz;
+    float sw = sin(tm * 1.3 + s * 4 + t * 1.7 + seed * 10), sw2 = cos(tm * 1.1 + s * 3 + t);
+    float3 sway = s1 * sw + s2 * sw2;
+    side = 0;
+    part = 1;
+    width = R * 0.03 * (1 - 0.8 * s);
+    if (plan == 1)   // four wide curtains from the centre, a delayed wave running down each after a pulse
+    {
+        float th = (t + 0.5) / 4 * 6.28318 + seed;
+        float3 radial = s1 * cos(th) + s2 * sin(th);
+        float3 tang = cross(up, radial);
+        float wave = sin(6.28318 * (ph - s * 0.9));
+        width = R * (0.32 - 0.14 * s);
+        float tw = s * 2.0 + t;
+        side = tang * cos(tw) + radial * sin(tw);
+        part = 3;
+        return radial * R * 0.15 - up * H * 0.7 - up * Lt * s - vel * Lt * s * s * 0.8 + radial * R * 0.6 * s +
+               tang * wave * 0.1 * Lt * s + sway * 0.05 * Lt * s;
+    }
+    if (plan == 4)   // a bundle of cords at each corner, hanging straight
+    {
+        uint per = max((uint)(n / 4), 1u), corner = t % 4, k = t / 4;
+        float th = 0.7854 + 1.5708 * corner + (k - (per - 1) * 0.5) * 0.12;
+        width = R * 0.02;
+        return bellAt(j, plan, 1, th, c, up, s1, s2) - up * Lt * s - vel * Lt * s * s * 0.8 + sway * 0.05 * Lt * s;
+    }
+    if (plan == 5)   // a compact cluster of frilled oral arms, lagging behind the pulse and opening a little
+    {
+        float th = (t + 0.5) / n * 6.28318 + seed * 3;
+        float3 radial = s1 * cos(th) + s2 * sin(th);
+        float cl = pulseC(ph - 0.15, duty);
+        width = R * 0.17 * (1 - 0.35 * s) * (1 + 0.25 * sin(s * 22 + t));
+        part = 4;
+        return radial * R * 0.25 - up * H * 0.9 - up * Lt * s + radial * R * 0.3 * s * (0.6 + 0.8 * cl) +
+               sway * 0.04 * Lt * s - vel * Lt * s * s * 0.5;
+    }
+    if (plan == 6)   // the stem, then clusters dangling from it
+    {
+        if (t == 0)
+        {
+            width = 0.0015;
+            return stemAt(j, s, up, s1, s2);
+        }
+        float Lc = R * 3;
+        width = R * 0.55 * (1 - 0.5 * s);
+        part = 2;
+        return stemAt(j, (t - 0.5) / max(n - 1, 1), up, s1, s2) + float3(0, 0, -1) * Lc * s + sway * 0.15 * Lc * s;
+    }
+    if (plan == 7)   // two long fishing tentacles from the flanks
+    {
+        float th = t * 3.14159 + 1.5708;
+        float3 radial = s1 * cos(th) + s2 * sin(th);
+        width = 0.0015;
+        return bellAt(j, plan, 0.45, th, c, up, s1, s2) + radial * Lt * 0.25 * s - up * Lt * 0.4 * s -
+               vel * Lt * s * s + sway * 0.1 * Lt * s;
+    }
+    // classic bell and crown: marginal tentacles from the rim (a crown's first one a very long filament)
+    float th = (t + 0.5) / n * 6.28318;
+    float3 radial = s1 * cos(th) + s2 * sin(th);
+    float L = (plan == 3 && t == 0) ? Lt * 12 : Lt;
+    if (plan == 3 && t == 0) width = R * 0.015;
+    return bellAt(j, plan, 1, th, c, up, s1, s2) - up * L * s - vel * L * s * s * 0.8 + sway * 0.12 * L * s +
+           radial * R * 0.15 * s;
+}
+
+)"
+R"(
+LifeOut VSJelly(uint vid : SV_VertexID, uint iid : SV_InstanceID)
+{
+    Jelly j = jellies[iid];
+    uint plan = (uint)(j.form.x + 0.5);
+    float R = j.pos.w, c = j.axis.w;
+    float3 up = normalize(j.axis.xyz), s1, s2;
+    basis(up, s1, s2);
+    LifeOut o;
+    o.id = iid;
+    o.ao = 1;
+    float3 lp, n;
+    if (vid < JBELL)
+    {
+        uint quad = vid / 6, corner = vid % 6;
+        float u, th;
+        float3 off = 0;
+        if (plan == 6)   // a few small swimming bells in a row, the contraction running back through them
+        {
+            if (quad >= 96) return degenerate(iid);
+            uint b = quad / 24, rr = (quad % 24) / 8, sg = quad % 8;
+            if (b >= (uint)(j.form.w + 0.5)) return degenerate(iid);
+            u = (rr + cu[corner]) / 3.0;
+            th = (sg + cr[corner]) / 8.0 * 6.28318;
+            c = pulseC(j.form.y - b * 0.18, j.form.z);
+            off = -up * (b * 1.7 * R);
+        }
+        else
+        {
+            uint r = quad / JB_S, sg = quad % JB_S;
+            u = (r + cu[corner]) / (float)JB_R;
+            th = (sg + cr[corner]) / (float)JB_S * 6.28318;
+        }
+        lp = off + bellAt(j, plan, u, th, c, up, s1, s2);
+        n = bellNormal(j, plan, u, th, c, up, s1, s2, lp - off);
+        o.uv = float2(u, th);
+        o.part = 0;
+    }
+    else
+    {
+        uint k = vid - JBELL;
+        uint t = k / (JT_M * 6), m = (k % (JT_M * 6)) / 6, corner = k % 6;
+        if (t >= (uint)j.shape.y) return degenerate(iid);
+        float s = (m + cu[corner]) / (float)JT_M;
+        float sgn = cr[corner] ? 1 : -1;
+        float width, width1;
+        float3 side, side1;
+        uint part, part1;
+        float3 p0 = tentacleAt(j, plan, t, s, c, up, s1, s2, width, side, part);
+        float3 p1 = tentacleAt(j, plan, t, s + 0.04, c, up, s1, s2, width1, side1, part1);
+        float3 tangent = normalize(p1 - p0 + 1e-6);
+        float w = max(max(width, 0.002), length(j.pos.xyz + p0) * 0.0007);
+        float3 sd;
+        if (dot(side, side) > 0.5)
+        {
+            sd = normalize(side - tangent * dot(side, tangent) + 1e-6);
+            n = normalize(cross(sd, tangent));
+        }
+        else
+        {
+            sd = ribbonSide(j.pos.xyz + p0, tangent);
+            n = -normalize(j.pos.xyz + p0);
+        }
+        lp = p0 + sd * w * sgn;
+        o.uv = float2(s, t);
+        o.part = part;
+    }
+    float3 wr = j.pos.xyz + lp;
+    o.wpos = wr;
+    o.n = n;
+    o.pos = clipOf(wr);
+    return o;
+}
+
+float4 PSJelly(LifeOut i) : SV_Target
+{
+    if (behindScene(i.pos, 0.0)) discard;
+    Jelly j = jellies[i.id];
+    uint plan = (uint)(j.form.x + 0.5);
+    float d = max(length(i.wpos), 1e-3);
+    float3 V = -i.wpos / d;
+    float3 N = normalize(i.n);
+    if (dot(N, V) < 0) N = -N;
+    float ndv = saturate(dot(N, V));
+    float fres = pow(1 - ndv, 2);
+    float3 col = litBy(N, i.wpos, j.tint.rgb) * lifeParams.z;
+    float glowAmt = j.glow.w * lifeParams.x * glowLevel(i.wpos) * (0.4 + 0.6 * j.axis.w);
+    float op = j.tint.w, u = i.uv.x, th = i.uv.y, tm = misc.y, ph = frac(j.form.y);
+    float alpha;
+    if (i.part == 0)
+    {
+        alpha = op * (0.35 + 0.65 * fres);   // the body face-on too, not only its rim
+        col += j.glow.rgb * glowAmt * (0.25 + 0.75 * u) * 0.5;
+        if (plan == 1)   // phantom: a dense, dark bell
+            alpha = op * (0.45 + 0.5 * fres);
+        else if (plan == 2)   // bag: a branching network of canals over a nearly clear sac
+        {
+            float sn = frac(j.shape.w) * 20;
+            float c1 = 1 - smoothstep(0.0, 0.05, abs(sin(th * 6 + sin(u * 7 + sn) * 0.6)));
+            float c2 = (1 - smoothstep(0.0, 0.04, abs(sin(th * 13 + sin(u * 11 + sn) * 1.1 + 1.3)))) *
+                       smoothstep(0.35, 0.6, u);
+            float canal = max(c1, c2 * 0.7) * step(0.03, u);
+            col += (j.tint.rgb * 0.8 + j.glow.rgb * glowAmt * 0.6) * canal;
+            alpha = op * (0.25 + 0.6 * fres) + canal * 0.3;
+        }
+        else if (plan == 3)   // crown: a dark opaque crown; after each pulse a ring of light runs around it
+        {
+            float band = exp(-pow((u - 0.52) / 0.05, 2));
+            float run = pow(0.5 + 0.5 * cos(th - ph * 6.28318 * 3), 8) * exp(-ph * 4);
+            col += j.glow.rgb * band * (0.15 + 2.5 * run) * j.glow.w * lifeParams.x * (0.5 + glowLevel(i.wpos));
+            if (u < 0.52) alpha = max(alpha, op * 0.75);
+            alpha = max(alpha, band * run * 0.8);
+        }
+        else if (plan == 4)   // box: clear faces, lit corner ridges
+        {
+            float ridge = pow(abs(sin(2 * th)), 16);
+            alpha = op * (0.2 + 0.45 * fres) + ridge * 0.45 * op;
+            col += j.glow.rgb * glowAmt * ridge * 0.8 + j.tint.rgb * ridge * 0.4;
+        }
+        else if (plan == 5)   // cauliflower: a thick cap, sometimes spotted
+        {
+            alpha = op * (0.45 + 0.5 * fres);
+            if (j.form.w > 0.5)
+            {
+                float2 g = float2(u * 7, th / 6.28318 * 16);
+                float sp = step(0.55, hash2(floor(g))) * smoothstep(0.32, 0.18, length(frac(g) - 0.5));
+                col = lerp(col, litBy(N, i.wpos, 0.9.xxx) * lifeParams.z, sp * 0.7);
+                alpha = max(alpha, sp * 0.9);
+            }
+        }
+        else if (plan == 6)
+            alpha = op * (0.4 + 0.6 * fres);
+        if (j.shape.w >= 10)   // comb bands: rainbow light running down eight meridians
+        {
+            float band = smoothstep(0.95, 1.0, abs(sin(th * 4))) * step(0.08, u) * step(u, 0.95);
+            float k = plan == 7 ? ndv * 2 : 0;   // comb jellies: the colours shift with the viewing angle
+            float3 rainbow = 0.5 + 0.5 * cos(6.28318 * (u * 2 - tm * 1.5 + k + float3(0, 0.33, 0.67)));
+            float glint = 1;
+            if (plan == 7)   // the beating comb plates: short glints running along the rows
+                glint = 0.4 + 2.0 * pow(0.5 + 0.5 * sin(u * 40 - tm * 10 + th), 6) * (0.3 + 1.5 * pow(1 - ndv, 1.5));
+            col += rainbow * band * (0.3 + dot(inscDepth.xyz, 0.33)) * glint;
+            alpha = max(alpha, band * 0.6);
+        }
+    }
+    else if (i.part == 2)   // siphonophore clusters: the visible part of the chain
+    {
+        alpha = op * 0.85 * (1 - 0.4 * u);
+        col += j.glow.rgb * (glowAmt * 1.5 + 0.1);
+    }
+    else if (i.part == 3)   // phantom curtains: opaque enough to read at a distance
+        alpha = op * 0.85 * (1 - 0.4 * u);
+    else if (i.part == 4)   // cauliflower arms
+    {
+        alpha = op * 0.9 * (1 - 0.3 * u);
+        col += j.glow.rgb * glowAmt * 0.3;
+    }
+    else
+    {
+        alpha = op * 0.5 * (1 - 0.6 * u);
+        col += j.glow.rgb * glowAmt * 0.4;
+    }
+    alpha = min(alpha, 0.92) * saturate(j.vel.w);   // never fully opaque
+    col = max(fogged(col, i.wpos) + shaftsTo(i.wpos, i.pos.xy), 0);
+    return float4(col * alpha, alpha);
+}
+)"
+R"(
+// ---- seabed beings (src/benthos.cpp): opaque ----
+static const uint BCOL = 180;   // column 3 rings x 10 sides
+static const uint BDISC = 30;   // oral disc 10 triangles
+static const uint BT_M = 5;     // tentacle segments
+static const uint SARM = 48;    // starfish arm: 4 segments x 2 slopes
+static const uint CTUBE = 384;  // cucumber body 8 x 8 quads
+
+float3 polypColumn(Being b, float3 up, float3 f, float3 sd, float u, float th, float H, float rc, float3 bend, float sink)
+{
+    float pen = b.fwd.w > 0.5 ? 1 : 0;
+    float3 radial = f * cos(th) + sd * sin(th);
+    return -up * sink + up * H * u + bend * u * u + radial * rc * (1 + 0.15 * sin(u * 3.14159)) * (1 - 0.5 * u * pen);
+}
+
+float3 polypTentacle(Being b, float3 up, float3 f, float3 sd, uint tt, float s, float H, float rc, float3 bend,
+                     float sink, float e)
+{
+    float t = misc.y, S = b.pos.w;
+    if (b.fwd.w < 0.5)   // anemone crown
+    {
+        float th = (tt + 0.5) / b.shape.y * 6.28318 + (tt % 2) * 0.2;
+        float3 radial = f * cos(th) + sd * sin(th);
+        float3 root = -up * sink + up * H + bend + radial * rc * 0.85;
+        float a = 0.9 + (tt % 2) * 0.35;
+        float3 dir = normalize(radial * cos(a) + up * sin(a));
+        float Lt = b.shape.z * S * pow(e, 1.5);
+        float3 sway = (f * sin(t * 0.9 + tt * 1.3 + s * 2.5) + sd * cos(t * 0.7 + tt * 0.9)) * 0.25 * Lt * s * s;
+        return root + dir * Lt * s - up * Lt * 0.3 * s * s + sway;
+    }
+    // sea pen: paired leaves up the stalk
+    float hk = 0.35 + 0.65 * (tt / max(b.shape.y - 1, 1));
+    float3 stalk = -up * sink + up * H * hk + bend * hk * hk;
+    float sign = (tt % 2) ? 1 : -1;
+    float phi = sign * 1.5708 + tt * 0.15;
+    float3 outward = f * cos(phi) + sd * sin(phi);
+    float Lp = b.shape.z * S * (1 - 0.5 * hk) * e;
+    float3 sway = (f * sin(t * 0.8 + tt * 0.7) + sd * cos(t * 0.6 + tt)) * 0.08 * Lp * s;
+    return stalk + outward * Lp * s + up * Lp * 0.45 * s + sway;
+}
+
+float3 starArm(Being b, float3 up, float3 dir, float3 perp, uint a, float s)
+{
+    float t = misc.y, R = b.pos.w, ph = b.shape.w;
+    float armLen = R * (0.85 + 0.15 * sin(ph * 0.3 + a));
+    float lift = R * 0.08 * b.shape.z * s * s * (0.5 + 0.5 * sin(t * 0.5 + a * 1.3 + ph));
+    float wig = 0.05 * R * s * s * sin(t * 0.3 + a * 2);
+    return dir * (R * 0.2 + armLen * 0.8 * s) + up * (lift + 0.01 * R) + perp * wig;
+}
+
+float3 cucumberSpine(Being b, float3 up, float3 f, float3 sd, float s, float r)
+{
+    float L = b.pos.w * (0.75 + 0.25 * b.up.w) * (1 + 0.12 * sin(b.shape.w * 1.2));
+    return f * L * (s - 0.5) + up * r * 0.8 + sd * sin(s * 3 + b.shape.w * 0.5) * 0.05 * L;
+}
+float cucumberRadius(Being b, float s)
+{
+    float ext = 0.75 + 0.25 * b.up.w;
+    return b.shape.x * b.pos.w * pow(sin(3.14159 * (0.1 + 0.8 * s)), 0.5) * (1 + 0.15 * sin(s * 12 - b.shape.w * 1.2)) / ext;
+}
+
+LifeOut VSBeing(uint vid : SV_VertexID, uint iid : SV_InstanceID)
+{
+    Being b = beings[iid];
+    uint kind = (uint)(b.fwd.w + 0.5);
+    float e = b.up.w, S = b.pos.w, t = misc.y, ph = b.shape.w;
+    float3 up = normalize(b.up.xyz);
+    float3 f = b.fwd.xyz - up * dot(b.fwd.xyz, up);
+    f = length(f) > 1e-4 ? normalize(f) : cross(up, float3(0, 1, 0));
+    float3 sd = cross(up, f);
+    LifeOut o;
+    o.id = iid;
+    o.part = 0;
+    o.ao = 1;
+    float3 lp, n;
+    if (kind <= 1)
+    {
+        float H = S * (0.12 + 0.88 * e);
+        float sink = (1 - e) * 0.25 * S + 0.03 * S;   // set into the seabed; pulled down into the sand
+        float rc = b.shape.x * S * (kind == 0 ? 1 + 0.4 * (1 - e) : 1);
+        float3 bend = (f * sin(t * 0.6 + ph * 0.37) + sd * cos(t * 0.45 + ph * 0.53)) * 0.06 * H * e * (kind == 1 ? 2 : 1);
+        if (vid < BCOL)
+        {
+            uint quad = vid / 6, corner = vid % 6;
+            uint r = quad / 10, sg = quad % 10;
+            float u = (r + cu[corner]) / 3.0, th = (sg + cr[corner]) / 10.0 * 6.28318;
+            lp = polypColumn(b, up, f, sd, u, th, H, rc, bend, sink);
+            n = f * cos(th) + sd * sin(th);
+            o.uv = float2(u, th);
+            o.ao = 0.35 + 0.65 * smoothstep(0.0, 0.6, u);   // dark where it meets the seabed
+        }
+        else if (vid < BCOL + BDISC)
+        {
+            uint k = (vid - BCOL) / 3, c = (vid - BCOL) % 3;
+            float th = (k + (c == 2 ? 1 : 0)) / 10.0 * 6.28318;
+            lp = c == 0 ? -up * sink + up * H + bend : polypColumn(b, up, f, sd, 1, th, H, rc, bend, sink);
+            n = up;
+            o.uv = float2(1, 0);
+            o.part = 2;
+            o.ao = c == 0 ? 0.6 : 0.9;   // the mouth sits in the shade of the crown
+        }
+        else
+        {
+            uint k = vid - BCOL - BDISC;
+            uint tt = k / (BT_M * 6), m = (k % (BT_M * 6)) / 6, corner = k % 6;
+            if (tt >= (uint)b.shape.y || e < 0.02) return degenerate(iid);
+            float s = (m + cu[corner]) / (float)BT_M;
+            float side = cr[corner] ? 1 : -1;
+            float3 p0 = polypTentacle(b, up, f, sd, tt, s, H, rc, bend, sink, e);
+            float3 p1 = polypTentacle(b, up, f, sd, tt, s + 0.05, H, rc, bend, sink, e);
+            float w = kind == 1 ? b.shape.z * S * 0.18 * (sin(3.14159 * s) + 0.2) * e : max(rc * 0.18 * (1 - 0.7 * s), 0.0015);
+            float3 rs = ribbonSide(b.pos.xyz + p0, normalize(p1 - p0 + 1e-6));
+            lp = p0 + rs * max(max(w, 0.0015), length(b.pos.xyz + p0) * 0.0007) * side;
+            n = normalize(-normalize(b.pos.xyz + p0) + rs * side * 1.2);   // round across its width, not flat
+            o.uv = float2(s, tt);
+            o.part = 1;
+            o.ao = 0.7 + 0.3 * s;
+        }
+    }
+    else if (kind == 2)   // starfish: a central disc and ridged arms lying on the seabed
+    {
+        float R = S;
+        if (vid < 36)
+        {
+            uint k = vid / 3, c = vid % 3;
+            float th = (k + (c == 2 ? 1 : 0)) / 12.0 * 6.28318;
+            lp = c == 0 ? up * R * b.shape.x * 0.5 : (f * cos(th) + sd * sin(th)) * R * 0.3 + up * R * b.shape.x * 0.25;
+            n = c == 0 ? up : normalize(up + (f * cos(th) + sd * sin(th)) * 0.6);
+            o.uv = float2(0, th);
+        }
+        else
+        {
+            uint k = vid - 36;
+            uint a = k / SARM, q = k % SARM;
+            if (a >= (uint)b.shape.y || vid >= 36 + 11 * SARM) return degenerate(iid);
+            uint seg = q / 12, face = (q % 12) / 6, corner = q % 6;
+            float phi = a / b.shape.y * 6.28318;
+            float3 dir = f * cos(phi) + sd * sin(phi);
+            float3 perp = cross(up, dir);
+            float s = (seg + cu[corner]) / 4.0;
+            float ee = cr[corner];            // 0 ridge .. 1 edge
+            float sideSign = face == 0 ? -1 : 1;
+            float w = b.shape.x * R * (1 - 0.85 * s) * 0.5;
+            float th = w * 0.6;
+            lp = starArm(b, up, dir, perp, a, s) + perp * sideSign * w * ee + up * th * (1 - ee);
+            n = normalize(up * w + perp * sideSign * th);
+            o.uv = float2(s, ee + a * 2);
+            o.ao = lerp(1.0, 0.5, ee);   // the arm's edge meets the seabed
+        }
+    }
+    else                  // sea cucumber: a warty body inching along, feeding tentacles at the front
+    {
+        if (vid < CTUBE)
+        {
+            uint quad = vid / 6, corner = vid % 6;
+            uint sg = quad / 8, sdn = quad % 8;
+            float s = (sg + cu[corner]) / 8.0, th = (sdn + cr[corner]) / 8.0 * 6.28318;
+            float r = cucumberRadius(b, s);
+            float3 radial = sd * cos(th) + up * sin(th) * (sin(th) < 0 ? 0.35 : 1);
+            lp = cucumberSpine(b, up, f, sd, s, r) + radial * r;
+            n = normalize(sd * cos(th) + up * sin(th));
+            o.uv = float2(s, th);
+            o.ao = 0.3 + 0.7 * saturate(0.55 + 0.6 * sin(th));   // the underside rests on the seabed
+        }
+        else
+        {
+            uint k = vid - CTUBE;
+            uint tt = k / 18, m = (k % 18) / 6, corner = k % 6;
+            if (tt >= (uint)b.shape.y || tt >= 12) return degenerate(iid);
+            float s = (m + cu[corner]) / 3.0;
+            float side = cr[corner] ? 1 : -1;
+            float phi = tt / b.shape.y * 6.28318;
+            float rf = cucumberRadius(b, 0.95);
+            float3 ring = sd * cos(phi) + up * sin(phi);
+            float3 root = cucumberSpine(b, up, f, sd, 1, rf) + ring * rf * 0.7;
+            float3 dir = normalize(f + ring * 0.8);
+            float Lt = b.shape.x * S * 1.2 * e;
+            float3 sway = sd * sin(t * 2 + tt) * 0.1 * Lt * s;
+            float3 p0 = root + dir * Lt * s + sway;
+            float3 p1 = root + dir * Lt * (s + 0.05) + sway;
+            float3 rs = ribbonSide(b.pos.xyz + p0, normalize(p1 - p0 + 1e-6));
+            lp = p0 + rs * max(max(rf * 0.12 * (1 - 0.6 * s), 0.0015), length(b.pos.xyz + p0) * 0.0007) * side;
+            n = normalize(-normalize(b.pos.xyz + p0) + rs * side * 1.2);
+            o.uv = float2(s, tt);
+            o.part = 1;
+        }
+    }
+    float3 wr = b.pos.xyz + lp;
+    o.wpos = wr;
+    o.n = n;
+    o.pos = clipOf(wr);
+    return o;
+}
+
+float4 PSBeing(LifeOut i) : SV_Target
+{
+    // drawn into the game's own depth buffer with the hardware depth test (no depth reads here)
+    Being b = beings[i.id];
+    uint kind = (uint)(b.fwd.w + 0.5);
+    float d = max(length(i.wpos), 1e-3);
+    float3 V = -i.wpos / d;
+    float3 N = normalize(i.n);
+    if (dot(N, V) < 0) N = -N;
+    float3 albedo = b.colA.rgb;
+    float3 glow = 0;
+    float night = glowLevel(i.wpos) * lifeParams.y * b.colA.w;
+    if (kind <= 1)
+    {
+        if (i.part == 0) albedo = lerp(b.colA.rgb * 0.6, b.colA.rgb, i.uv.x);
+        else if (i.part == 2) albedo = lerp(b.colA.rgb, b.colB.rgb, 0.5);
+        else
+        {
+            albedo = lerp(b.colB.rgb, saturate(b.colB.rgb * 1.3 + 0.1), i.uv.x);
+            glow = b.colB.rgb * smoothstep(0.65, 1, i.uv.x) * night * (0.6 + 0.4 * sin(misc.y * 2 + b.colB.w * 20 + i.uv.y));
+        }
+    }
+    else if (kind == 2)
+    {
+        float dots = step(0.8, hash2(floor(float2(i.uv.x * 14, i.uv.y * 4)) + b.colB.w * 13));
+        albedo = lerp(b.colA.rgb, b.colB.rgb, dots * 0.8) * lerp(1.15, 0.85, frac(i.uv.y));
+    }
+    else
+    {
+        // warts: raised bumps that tilt the normal and catch the light
+        float2 cell = float2(i.uv.x * 20, i.uv.y * 1.3);
+        float h = hash2(floor(cell) + b.colB.w * 7);
+        float warts = step(0.72, h);
+        float2 fc = frac(cell) - 0.5;
+        float3 tilt = float3(fc.x, fc.y, -fc.x * fc.y) * warts * 1.4;
+        N = normalize(N + tilt);
+        albedo = i.part == 1 ? b.colB.rgb : lerp(b.colA.rgb, b.colB.rgb, warts * 0.6);
+    }
+    float depthBelow = max(inscDepth.w - i.wpos.z, 0);
+    float3 down = exp(-kdStr.xyz * depthBelow);
+    float3 col = litBy(N, i.wpos, albedo * i.ao) * lifeParams.w + glow;
+    // a wet sheen, and daylight shining through thin tentacles from behind
+    float3 r = reflect(-V, N);
+    col += surfGlint.xyz * down * (pow(saturate(dot(r, sunDay.xyz)), 40) * sunDay.w * 0.5 +
+                                   pow(1 - saturate(dot(N, V)), 4) * 0.08) * i.ao;
+    if (i.part == 1)
+        col += b.colB.rgb * surfGlint.xyz * down * pow(saturate(dot(-V, sunDay.xyz)), 3) * sunDay.w * 0.35;
+    return float4(max(fogged(col, i.wpos) + shaftsTo(i.wpos, i.pos.xy), 0), 1);
+}
+)"
+R"(
 // Land probes (fauna.cpp buildProbes): one point per probe on the top pixel row; each reads the scene depth where its
 // world point projects and reports whether the point lies behind a surface (inside land, a rock, a hull).
+// Entries with w = 1 are seabed samples (benthos.cpp): a screen point whose depth gives a world position and normal.
 StructuredBuffer<float4> probes : register(t2);
 RWStructuredBuffer<float4> results : register(u0);
 struct ProbeOut { float4 pos : SV_Position; nointerpolation uint id : TEXCOORD0; };
@@ -931,11 +1683,40 @@ ProbeOut VSProbe(uint vid : SV_VertexID)
     return o;
 }
 
+float3 rayAt(int2 px, out bool valid)
+{
+    float raw = depthTex.Load(int3(px, 0));
+    valid = raw > 0;
+    float2 ndc = float2((px.x + 0.5) / camScreen.z * 2 - 1, 1 - (px.y + 0.5) / camScreen.w * 2);
+    float3 a = row0.xyz - ndc.x * row3.xyz;
+    float3 b = row1.xyz - ndc.y * row3.xyz;
+    float3 d = normalize(cross(a, b));
+    float3 fwd = normalize(row3.xyz);
+    if (dot(d, fwd) < 0) d = -d;
+    float viewZ = valid ? cNear.w / raw : 1e6;
+    return d * viewZ / max(dot(d, fwd), 1e-3);
+}
+
 void PSProbe(ProbeOut i)
 {
-    float3 p = probes[i.id].xyz;
+    // (rayAt is defined above; the sample branch below and the ground fit use it)
+    float4 entry = probes[i.id];
+    if (entry.w > 0.5)   // seabed sample: world position and an up-facing normal, or w = -1
+    {
+        int2 px = int2((entry.x * 0.5 + 0.5) * camScreen.z, (0.5 - entry.y * 0.5) * camScreen.w);
+        px = clamp(px, int2(0, 0), int2(camScreen.zw) - 4);
+        bool v0, v1, v2;
+        float3 p0 = rayAt(px, v0), p1 = rayAt(px + int2(3, 0), v1), p2 = rayAt(px + int2(0, 3), v2);
+        float3 nrm = normalize(cross(p1 - p0, p2 - p0) + 1e-9);
+        if (dot(nrm, -p0) < 0) nrm = -nrm;   // the side facing the camera
+        bool ok = v0 && v1 && v2 && nrm.z > 0.5 && length(p1 - p0) < 1 && length(p2 - p0) < 1;
+        float packed = floor((nrm.x * 0.5 + 0.5) * 1023 + 0.5) * 1024 + floor((nrm.y * 0.5 + 0.5) * 1023 + 0.5);
+        results[i.id] = float4(p0, ok ? packed : -1);
+        return;
+    }
+    float3 p = entry.xyz;
     float dist = max(length(p), 1e-3);
-    float4 r = float4(0, 0, dist, fishParams.z);   // unknown unless it projects on screen
+    float4 r = float4(0, 0, entry.w > 1.5 ? -1 : dist, fishParams.z);   // unknown unless it projects on screen
     float rowLen = length(row3.xyz);
     float w = dot(row3.xyz, p) + camOffset.z;
     if (w > cNear.w * rowLen)
@@ -949,6 +1730,15 @@ void PSProbe(ProbeOut i)
             float sceneDist = min(viewZ / max(dot(p / dist, row3.xyz / rowLen), 1e-3), 1e6);
             r.x = dist > sceneDist + 0.3 ? 2 : 1;
             r.y = sceneDist;
+            if (entry.w > 1.5)   // ground fit: the seabed's normal where the ray meets it (z: packed, or -1)
+            {
+                bool v0, v1, v2;
+                float3 q0 = rayAt(px, v0), q1 = rayAt(px + int2(3, 0), v1), q2 = rayAt(px + int2(0, 3), v2);
+                float3 nrm = normalize(cross(q1 - q0, q2 - q0) + 1e-9);
+                if (dot(nrm, -q0) < 0) nrm = -nrm;
+                bool ok = v0 && v1 && v2 && nrm.z > 0.3 && length(q1 - q0) < 1 && length(q2 - q0) < 1;
+                r.z = ok ? floor((nrm.x * 0.5 + 0.5) * 1023 + 0.5) * 1024 + floor((nrm.y * 0.5 + 0.5) * 1023 + 0.5) : -1;
+            }
         }
     }
     results[i.id] = r;
@@ -976,6 +1766,18 @@ struct Gpu
     ID3DBlob* fishPs = nullptr;
     ID3DBlob* probeVs = nullptr;
     ID3DBlob* probePs = nullptr;
+    ID3DBlob* jellyVs = nullptr;
+    ID3DBlob* jellyPs = nullptr;
+    ID3DBlob* beingVs = nullptr;
+    ID3DBlob* beingPs = nullptr;
+    ID3D12PipelineState* jellyPso = nullptr;
+    ID3D12PipelineState* beingPso = nullptr;
+    ID3D12Resource* jellyUpload = nullptr;
+    std::uint8_t* jellyMapped = nullptr;
+    ID3D12Resource* beingUpload = nullptr;
+    std::uint8_t* beingMapped = nullptr;
+    int probeSplit[kFishSlots][4]{};     // fish probes, jelly probes, seabed samples, ground snaps
+    float probeCam[kFishSlots][3]{};     // camera position when they were drawn
     ID3D12PipelineState* probePso = nullptr;
     ID3D12Resource* probeUpload = nullptr;
     std::uint8_t* probeMapped = nullptr;
@@ -994,6 +1796,9 @@ struct Gpu
     UINT64 fishDepthW = 0;
     UINT fishDepthH = 0;
     struct Retired { ID3D12Resource* r = nullptr; UINT64 frame = 0; } retired[8];
+    ID3D12Resource* sceneCopy = nullptr;   // refraction: the scene before the water pass (PIXEL_SHADER_RESOURCE)
+    UINT64 sceneCopyW = 0;
+    UINT sceneCopyH = 0;
     UINT64 fishFrame = 0;
 };
 Gpu g_gpu;
@@ -1018,7 +1823,7 @@ bool compileShaders()
     if (!(compile("VS", "vs_5_0", &g_gpu.vs) && compile("PS", "ps_5_0", &g_gpu.ps))) {
         return false;
     }
-    if (Fauna::config().enabled) {
+    if (Fauna::config().enabled || Drifters::config().enabled || Benthos::config().enabled) {
         const auto fish = [&](const char* entry, const char* target, ID3DBlob** out) {
             const HRESULT hr = D3DCompile(kFishShader, sizeof(kFishShader) - 1, "PlayerDivingFish", nullptr, nullptr,
                                           entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, out, &errors);
@@ -1034,7 +1839,9 @@ bool compileShaders()
             return true;
         };
         g_gpu.fishFailed = !(fish("VS", "vs_5_0", &g_gpu.fishVs) && fish("PS", "ps_5_0", &g_gpu.fishPs) &&
-                             fish("VSProbe", "vs_5_0", &g_gpu.probeVs) && fish("PSProbe", "ps_5_0", &g_gpu.probePs));
+                             fish("VSProbe", "vs_5_0", &g_gpu.probeVs) && fish("PSProbe", "ps_5_0", &g_gpu.probePs) &&
+                             fish("VSJelly", "vs_5_0", &g_gpu.jellyVs) && fish("PSJelly", "ps_5_0", &g_gpu.jellyPs) &&
+                             fish("VSBeing", "vs_5_0", &g_gpu.beingVs) && fish("PSBeing", "ps_5_0", &g_gpu.beingPs));
     } else {
         g_gpu.fishFailed = true;
     }
@@ -1047,7 +1854,7 @@ bool createPipeline(GCL* cl)
         g_logger->error("[shader] GetDevice failed");
         return false;
     }
-    D3D12_DESCRIPTOR_RANGE range{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0 };
+    D3D12_DESCRIPTOR_RANGE range{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0 };   // t0 depth, t1 scene copy
     D3D12_ROOT_PARAMETER params[2]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[0].Constants = { 0, 0, kNumConstants };
@@ -1055,7 +1862,13 @@ bool createPipeline(GCL* cl)
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[1].DescriptorTable = { 1, &range };
     params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-    D3D12_ROOT_SIGNATURE_DESC rs{ 2, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+    D3D12_STATIC_SAMPLER_DESC sampler{};
+    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.MaxLOD = D3D12_FLOAT32_MAX;
+    sampler.ShaderRegister = 0;
+    sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_ROOT_SIGNATURE_DESC rs{ 2, params, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE };
     ID3DBlob* blob = nullptr;
     ID3DBlob* errors = nullptr;
     if (FAILED(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors))) {
@@ -1102,8 +1915,9 @@ bool createPipeline(GCL* cl)
         return false;
     }
 
-    // slots 0..kRing-1: the water's depth SRV; kRing + kFishTable * slot: the fish table (fauna)
-    D3D12_DESCRIPTOR_HEAP_DESC hd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kRing * (1 + kFishTable),
+    // slots 0..kRing-1: unused (formerly the water's depth); kRing + kFishTable * slot: the fish table (fauna);
+    // kWaterTable + 2 * slot: the water's table (depth, scene copy)
+    D3D12_DESCRIPTOR_HEAP_DESC hd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kRing * (3 + kFishTable),
                                    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
     D3D12_DESCRIPTOR_HEAP_DESC rd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kRing, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
     if (FAILED(g_gpu.device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap),
@@ -1124,8 +1938,8 @@ void transition(GCL* cl, ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RE
 bool createFishPipeline()
 {
     ID3D12Device* dev = g_gpu.device;
-    const D3D12_DESCRIPTOR_RANGE ranges[2] = { { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 0, 0 },
-                                               { D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 3 } };
+    const D3D12_DESCRIPTOR_RANGE ranges[2] = { { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 0, 0, 0 },
+                                               { D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 5 } };
     D3D12_ROOT_PARAMETER params[2]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[0].Constants = { 0, 0, kFishConstants };
@@ -1198,7 +2012,43 @@ bool createFishPipeline()
         return SUCCEEDED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, state, nullptr,
                                                       __uuidof(ID3D12Resource), reinterpret_cast<void**>(out)));
     };
-    const UINT64 probeBytes = static_cast<UINT64>(Fauna::kMaxProbes) * 16;
+    // seabed beings: as the fish (opaque, our depth); jellies: premultiplied blend, depth test without writes
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC bp = pd;
+    bp.VS = { g_gpu.beingVs->GetBufferPointer(), g_gpu.beingVs->GetBufferSize() };
+    bp.PS = { g_gpu.beingPs->GetBufferPointer(), g_gpu.beingPs->GetBufferSize() };
+    // into the game's depth buffer (D32S8), so TAA reprojects them and fish/jellies/probes see them as scene
+    bp.DSVFormat = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC jp = pd;
+    jp.VS = { g_gpu.jellyVs->GetBufferPointer(), g_gpu.jellyVs->GetBufferSize() };
+    jp.PS = { g_gpu.jellyPs->GetBufferPointer(), g_gpu.jellyPs->GetBufferSize() };
+    auto& jb = jp.BlendState.RenderTarget[0];
+    jb.BlendEnable = TRUE;
+    jb.SrcBlend = D3D12_BLEND_ONE;
+    jb.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+    jb.BlendOp = D3D12_BLEND_OP_ADD;
+    jb.SrcBlendAlpha = D3D12_BLEND_ZERO;
+    jb.DestBlendAlpha = D3D12_BLEND_ONE;
+    jb.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+    jb.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN |
+                               D3D12_COLOR_WRITE_ENABLE_BLUE;
+    jp.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+    if (FAILED(dev->CreateGraphicsPipelineState(&bp, __uuidof(ID3D12PipelineState),
+                                                reinterpret_cast<void**>(&g_gpu.beingPso))) ||
+        FAILED(dev->CreateGraphicsPipelineState(&jp, __uuidof(ID3D12PipelineState),
+                                                reinterpret_cast<void**>(&g_gpu.jellyPso)))) {
+        g_logger->error("[fauna] jelly / seabed pipelines failed");
+        return false;
+    }
+    const UINT64 probeBytes = static_cast<UINT64>(kProbeEntries) * 16;
+    if (!buffer(D3D12_HEAP_TYPE_UPLOAD, static_cast<UINT64>(kFishSlots) * Drifters::kMax * sizeof(Drifters::Instance),
+                D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, &g_gpu.jellyUpload) ||
+        !buffer(D3D12_HEAP_TYPE_UPLOAD, static_cast<UINT64>(kFishSlots) * Benthos::kMax * sizeof(Benthos::Instance),
+                D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, &g_gpu.beingUpload) ||
+        FAILED(g_gpu.jellyUpload->Map(0, nullptr, reinterpret_cast<void**>(&g_gpu.jellyMapped))) ||
+        FAILED(g_gpu.beingUpload->Map(0, nullptr, reinterpret_cast<void**>(&g_gpu.beingMapped)))) {
+        g_logger->error("[fauna] jelly / seabed buffers failed");
+        return false;
+    }
     if (!buffer(D3D12_HEAP_TYPE_UPLOAD, probeBytes * kFishSlots, D3D12_RESOURCE_FLAG_NONE,
                 D3D12_RESOURCE_STATE_GENERIC_READ, &g_gpu.probeUpload) ||
         !buffer(D3D12_HEAP_TYPE_DEFAULT, probeBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
@@ -1226,7 +2076,7 @@ bool createFishPipeline()
         g_logger->error("[fauna] instance buffer failed");
         return false;
     }
-    D3D12_DESCRIPTOR_HEAP_DESC dh{ D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+    D3D12_DESCRIPTOR_HEAP_DESC dh{ D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
     if (FAILED(dev->CreateDescriptorHeap(&dh, __uuidof(ID3D12DescriptorHeap),
                                          reinterpret_cast<void**>(&g_gpu.dsvHeap)))) {
         g_logger->error("[fauna] DSV heap failed");
@@ -1290,7 +2140,68 @@ bool ensureFishDepth(UINT64 w, UINT h)
     return true;
 }
 
+// Refraction: a texture to copy the scene into (same description), recreated with the render size.
+bool ensureSceneCopy(const D3D12_RESOURCE_DESC& sd)
+{
+    if (g_gpu.sceneCopy && g_gpu.sceneCopyW == sd.Width && g_gpu.sceneCopyH == sd.Height) {
+        return true;
+    }
+    if (g_gpu.sceneCopy) {
+        bool parked = false;
+        for (auto& old : g_gpu.retired) {
+            if (!old.r) {
+                old = { g_gpu.sceneCopy, g_gpu.fishFrame };
+                parked = true;
+                break;
+            }
+        }
+        if (!parked) return false;
+        g_gpu.sceneCopy = nullptr;
+    }
+    D3D12_HEAP_PROPERTIES heap{ D3D12_HEAP_TYPE_DEFAULT };
+    D3D12_RESOURCE_DESC td = sd;
+    td.Alignment = 0;
+    td.MipLevels = 1;
+    td.Flags = D3D12_RESOURCE_FLAG_NONE;
+    if (FAILED(g_gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &td,
+                                                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                                     __uuidof(ID3D12Resource),
+                                                     reinterpret_cast<void**>(&g_gpu.sceneCopy)))) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            g_logger->warn("[shader] scene copy for refraction failed: refraction off");
+        }
+        g_gpu.sceneCopy = nullptr;
+        return false;
+    }
+    g_gpu.sceneCopyW = sd.Width;
+    g_gpu.sceneCopyH = sd.Height;
+    return true;
+}
+
 // Called inside drawWater, with the scene bound as our render target and our descriptor heap set.
+// Fish (opaque), seabed beings (opaque), jellies (blended), then the probe points whose results come back later.
+float lifeScale(float life)
+{
+    const Fauna::Config& fc = Fauna::config();
+    if (!fc.livingPlanetsOnly) return 1.0f;
+    if (life >= 0.0f) return life;
+    return fc.unknownPlanets ? 1.0f : 0.0f;
+}
+
+void srvBuffer(ID3D12Resource* buffer, UINT64 first, UINT count, UINT stride, D3D12_CPU_DESCRIPTOR_HANDLE at)
+{
+    D3D12_SHADER_RESOURCE_VIEW_DESC d{};
+    d.Format = DXGI_FORMAT_UNKNOWN;
+    d.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    d.Buffer.FirstElement = first;
+    d.Buffer.NumElements = (std::max)(count, 1u);
+    d.Buffer.StructureByteStride = stride;
+    g_gpu.device->CreateShaderResourceView(buffer, &d, at);
+}
+
 void drawFish(GCL* cl, ID3D12Resource* depth, D3D12_CPU_DESCRIPTOR_HANDLE rtv, const D3D12_RESOURCE_DESC& sd,
               UINT slot, const float* waterConstants, const CameraData& cam, const RenderFx::WaterView& v)
 {
@@ -1300,7 +2211,8 @@ void drawFish(GCL* cl, ID3D12Resource* depth, D3D12_CPU_DESCRIPTOR_HANDLE rtv, c
     if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
     const float dt = last.QuadPart ? static_cast<float>(now.QuadPart - last.QuadPart) / freq.QuadPart : 0.0f;
     last = now;
-    if (g_gpu.fishFailed || !cam.ok || !Fauna::config().enabled) {
+    const bool anyLife = Fauna::config().enabled || Drifters::config().enabled || Benthos::config().enabled;
+    if (g_gpu.fishFailed || !cam.ok || !anyLife) {
         return;
     }
     if (!g_gpu.fishReady) {
@@ -1317,25 +2229,43 @@ void drawFish(GCL* cl, ID3D12Resource* depth, D3D12_CPU_DESCRIPTOR_HANDLE rtv, c
     const float surfaceZ = cam.pos[2] + (std::max)(0.0f, v.cameraDepth);
     const std::uint32_t frame = g_gpu.fishRing++;
     const UINT ring = frame % kFishSlots;
-    const UINT64 probeBytes = static_cast<UINT64>(Fauna::kMaxProbes) * 16;
-    // land probes drawn kProbeLag frames ago (their slot is reused below, so read it first)
+    const UINT64 probeBytes = static_cast<UINT64>(kProbeEntries) * 16;
+    // probes and seabed samples drawn kProbeLag frames ago (their slot is reused below, so read it first)
     {
         const UINT old = (frame + kFishSlots - kProbeLag) % kFishSlots;
         if (g_gpu.probeTag[old] && frame - g_gpu.probeTag[old] >= kProbeLag && g_gpu.probeCount[old] > 0) {
-            float results[Fauna::kMaxProbes * 4];
+            static float results[kProbeEntries * 4];
             std::memcpy(results, g_gpu.readbackMapped + old * probeBytes, sizeof(float) * 4 * g_gpu.probeCount[old]);
-            Fauna::readProbes(results, g_gpu.probeCount[old], g_gpu.probeTag[old]);
+            const int* split = g_gpu.probeSplit[old];
+            Fauna::readProbes(results, split[0], g_gpu.probeTag[old]);
+            Drifters::readProbes(results + 4 * split[0], split[1], g_gpu.probeTag[old]);
+            Benthos::readSamples(results + 4 * (split[0] + split[1]), split[2], g_gpu.probeCam[old], surfaceZ);
+            Benthos::readSnaps(results + 4 * (split[0] + split[1] + split[2]), split[3], g_gpu.probeCam[old],
+                               g_gpu.probeTag[old]);
         }
         g_gpu.probeTag[ring] = 0;
     }
-    auto* instances = reinterpret_cast<Fauna::Instance*>(g_gpu.fishMapped) + static_cast<size_t>(ring) * Fauna::kMaxFish;
-    const int count = Fauna::update(cam.pos, surfaceZ, fwd, dt, v.fauna, instances, Fauna::kMaxFish);
-    if (count <= 0) {
+    const float life = lifeScale(v.fauna);
+    Life::worldSeed() = v.planet;   // the planet's own species
+    const float hide = Life::hidingDistance(waterConstants, 30.0f);   // waterConstants[0..2] = view attenuation
+    auto* fish = reinterpret_cast<Fauna::Instance*>(g_gpu.fishMapped) + static_cast<size_t>(ring) * Fauna::kMaxFish;
+    auto* jelly = reinterpret_cast<Drifters::Instance*>(g_gpu.jellyMapped) + static_cast<size_t>(ring) * Drifters::kMax;
+    auto* being = reinterpret_cast<Benthos::Instance*>(g_gpu.beingMapped) + static_cast<size_t>(ring) * Benthos::kMax;
+    const int fishCount = Fauna::config().enabled ? Fauna::update(cam.pos, surfaceZ, fwd, dt, v.fauna, fish, Fauna::kMaxFish) : 0;
+    const int jellyCount = Drifters::update(cam.pos, surfaceZ, hide, dt, life, jelly, Drifters::kMax);
+    const int beingCount = Benthos::update(cam.pos, surfaceZ, dt, life, hide, being, Benthos::kMax);
+
+    const std::uint32_t tag = (frame & 0xFFFFFF) ? (frame & 0xFFFFFF) : 1;
+    float* probeOut = reinterpret_cast<float*>(g_gpu.probeMapped + ring * probeBytes);
+    const int nf = fishCount > 0 ? Fauna::buildProbes(probeOut, Fauna::kMaxProbes, tag) : 0;
+    const int nj = Drifters::buildProbes(probeOut + 4 * nf, Drifters::kMax, tag);
+    const int nb = Benthos::buildSamples(probeOut + 4 * (nf + nj), Benthos::kSamples, tag);
+    const int ns = Benthos::buildSnaps(probeOut + 4 * (nf + nj + nb), Benthos::kSnaps, tag);
+    const int probes = nf + nj + nb + ns;
+    if (fishCount + jellyCount + beingCount + probes <= 0) {
         return;
     }
-    const std::uint32_t tag = (frame & 0xFFFFFF) ? (frame & 0xFFFFFF) : 1;
-    const int probes = Fauna::buildProbes(reinterpret_cast<float*>(g_gpu.probeMapped + ring * probeBytes),
-                                          Fauna::kMaxProbes, tag);
+
     float constants[kFishConstants];
     std::memcpy(constants, waterConstants, sizeof(float) * kNumConstants);
     const auto offset = [&](const float* row) {
@@ -1343,16 +2273,25 @@ void drawFish(GCL* cl, ID3D12Resource* depth, D3D12_CPU_DESCRIPTOR_HANDLE rtv, c
                                   static_cast<double>(row[2]) * cam.pos[2] + row[3]);
     };
     const float k0 = offset(cam.r0), k1 = offset(cam.r1), k3 = offset(cam.r3);
-    const float extra[8] = { Fauna::config().brightness, Fauna::config().shimmer, static_cast<float>(tag), 0.0f,
-                             k0, k1, k3, 0.0f };
+    const float extra[12] = { Fauna::config().brightness, Fauna::config().shimmer, static_cast<float>(tag), 0.0f,
+                              k0, k1, k3, 0.0f,
+                              Drifters::config().glow, Benthos::config().glow, Drifters::config().brightness,
+                              Benthos::config().brightness };
     std::memcpy(constants + kNumConstants, extra, sizeof(extra));
-    static bool logged = false;
-    if (!logged) {
-        logged = true;
-        char line[200];
-        std::snprintf(line, sizeof(line), "[fauna] drawing %d fish; camera offsets %.4f %.4f %.4f (expected ~0)", count,
-                      k0, k1, k3);
+    static ULONGLONG lastLog = 0;
+    if (GetTickCount64() - lastLog > 10000) {
+        lastLog = GetTickCount64();
+        int kinds[4];
+        Benthos::kindCounts(kinds);
+        char line[240];
+        std::snprintf(line, sizeof(line),
+                      "[fauna] %d fish, %d jellies, %d seabed beings (polyps %d, sea pens %d, starfish %d, sea "
+                      "cucumbers %d; life %.2f, hide %.0f m)",
+                      fishCount, jellyCount, beingCount, kinds[0], kinds[1], kinds[2], kinds[3], life, hide);
         g_logger->info(line);
+        char placed[320];
+        Benthos::placementReport(surfaceZ, placed, sizeof(placed));
+        g_logger->info(placed);
     }
 
     const UINT base = kRing + slot * kFishTable;
@@ -1366,43 +2305,37 @@ void drawFish(GCL* cl, ID3D12Resource* depth, D3D12_CPU_DESCRIPTOR_HANDLE rtv, c
     ds.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     ds.Texture2D.MipLevels = 1;
     g_gpu.device->CreateShaderResourceView(depth, &ds, cpu);
-    D3D12_SHADER_RESOURCE_VIEW_DESC fs{};
-    fs.Format = DXGI_FORMAT_UNKNOWN;
-    fs.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-    fs.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    fs.Buffer.FirstElement = static_cast<UINT64>(ring) * Fauna::kMaxFish;
-    fs.Buffer.NumElements = static_cast<UINT>(count);
-    fs.Buffer.StructureByteStride = sizeof(Fauna::Instance);
     cpu.ptr += g_gpu.srvStride;
-    g_gpu.device->CreateShaderResourceView(g_gpu.fishUpload, &fs, cpu);
-    D3D12_SHADER_RESOURCE_VIEW_DESC ps{};
-    ps.Format = DXGI_FORMAT_UNKNOWN;
-    ps.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-    ps.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    ps.Buffer.FirstElement = static_cast<UINT64>(ring) * Fauna::kMaxProbes;
-    ps.Buffer.NumElements = Fauna::kMaxProbes;
-    ps.Buffer.StructureByteStride = 16;
+    srvBuffer(g_gpu.fishUpload, static_cast<UINT64>(ring) * Fauna::kMaxFish, static_cast<UINT>(fishCount),
+              sizeof(Fauna::Instance), cpu);
     cpu.ptr += g_gpu.srvStride;
-    g_gpu.device->CreateShaderResourceView(g_gpu.probeUpload, &ps, cpu);
+    srvBuffer(g_gpu.probeUpload, static_cast<UINT64>(ring) * kProbeEntries, kProbeEntries, 16, cpu);
+    cpu.ptr += g_gpu.srvStride;
+    srvBuffer(g_gpu.jellyUpload, static_cast<UINT64>(ring) * Drifters::kMax, static_cast<UINT>(jellyCount),
+              sizeof(Drifters::Instance), cpu);
+    cpu.ptr += g_gpu.srvStride;
+    srvBuffer(g_gpu.beingUpload, static_cast<UINT64>(ring) * Benthos::kMax, static_cast<UINT>(beingCount),
+              sizeof(Benthos::Instance), cpu);
     D3D12_UNORDERED_ACCESS_VIEW_DESC us{};
     us.Format = DXGI_FORMAT_UNKNOWN;
     us.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-    us.Buffer.NumElements = Fauna::kMaxProbes;
+    us.Buffer.NumElements = kProbeEntries;
     us.Buffer.StructureByteStride = 16;
     cpu.ptr += g_gpu.srvStride;
     g_gpu.device->CreateUnorderedAccessView(g_gpu.probeResults, nullptr, &us, cpu);
 
     const D3D12_CPU_DESCRIPTOR_HANDLE dsv = g_gpu.dsvHeap->GetCPUDescriptorHandleForHeapStart();
+    D3D12_CPU_DESCRIPTOR_HANDLE sceneDsv = dsv;
+    sceneDsv.ptr += g_gpu.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
     cl->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, 0, nullptr);
-    cl->SetPipelineState(g_gpu.fishPso);
     cl->SetGraphicsRootSignature(g_gpu.fishRoot);
     cl->SetGraphicsRoot32BitConstants(0, kFishConstants, constants, 0);
     cl->SetGraphicsRootDescriptorTable(1, gpu);
-    cl->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
-    cl->DrawInstanced(kFishVerts, static_cast<UINT>(count), 0, 0);
 
+    // 1. probes and seabed samples first: they must see the scene without our seabed beings in it
     if (probes > 0) {
         transition(cl, g_gpu.probeResults, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        cl->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
         cl->SetPipelineState(g_gpu.probePso);
         cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
         cl->DrawInstanced(static_cast<UINT>(probes), 1, 0, 0);
@@ -1411,6 +2344,35 @@ void drawFish(GCL* cl, ID3D12Resource* depth, D3D12_CPU_DESCRIPTOR_HANDLE rtv, c
         transition(cl, g_gpu.probeResults, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
         g_gpu.probeTag[ring] = tag;
         g_gpu.probeCount[ring] = probes;
+        g_gpu.probeSplit[ring][0] = nf;
+        g_gpu.probeSplit[ring][1] = nj;
+        g_gpu.probeSplit[ring][2] = nb;
+        g_gpu.probeSplit[ring][3] = ns;
+        for (int c = 0; c < 3; ++c) g_gpu.probeCam[ring][c] = cam.pos[c];
+    }
+    cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    // 2. seabed beings into the game's own depth buffer (hardware depth test against the scene; TAA then
+    //    reprojects them like scene geometry, and fish and jellies are hidden behind them)
+    if (beingCount > 0) {
+        D3D12_DEPTH_STENCIL_VIEW_DESC dv{};
+        dv.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+        g_gpu.device->CreateDepthStencilView(depth, &dv, sceneDsv);
+        transition(cl, depth, kSceneState, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        cl->OMSetRenderTargets(1, &rtv, FALSE, &sceneDsv);
+        cl->SetPipelineState(g_gpu.beingPso);
+        cl->DrawInstanced(kBeingVerts, static_cast<UINT>(beingCount), 0, 0);
+        transition(cl, depth, D3D12_RESOURCE_STATE_DEPTH_WRITE, kSceneState);
+    }
+    // 3. fish (opaque) and jellies (blended) with our own depth, tested against the scene depth by hand
+    cl->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+    if (fishCount > 0) {
+        cl->SetPipelineState(g_gpu.fishPso);
+        cl->DrawInstanced(kFishVerts, static_cast<UINT>(fishCount), 0, 0);
+    }
+    if (jellyCount > 0) {
+        cl->SetPipelineState(g_gpu.jellyPso);
+        cl->DrawInstanced(kJellyVerts, static_cast<UINT>(jellyCount), 0, 0);
     }
 }
 
@@ -1511,10 +2473,11 @@ void drawWater(void* ctx, void* res)
         }
     }
     const UINT slot = g_gpu.ring++ % kRing;
+    const UINT waterTable = kRing * (1 + kFishTable) + 2 * slot;
     D3D12_CPU_DESCRIPTOR_HANDLE srvCpu = g_gpu.srvHeap->GetCPUDescriptorHandleForHeapStart();
-    srvCpu.ptr += static_cast<SIZE_T>(slot) * g_gpu.srvStride;
+    srvCpu.ptr += static_cast<SIZE_T>(waterTable) * g_gpu.srvStride;
     D3D12_GPU_DESCRIPTOR_HANDLE srvGpu = g_gpu.srvHeap->GetGPUDescriptorHandleForHeapStart();
-    srvGpu.ptr += static_cast<UINT64>(slot) * g_gpu.srvStride;
+    srvGpu.ptr += static_cast<UINT64>(waterTable) * g_gpu.srvStride;
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = g_gpu.rtvHeap->GetCPUDescriptorHandleForHeapStart();
     rtv.ptr += static_cast<SIZE_T>(slot) * g_gpu.rtvStride;
 
@@ -1524,6 +2487,18 @@ void drawWater(void* ctx, void* res)
     srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     srv.Texture2D.MipLevels = 1;
     g_gpu.device->CreateShaderResourceView(depth, &srv, srvCpu);
+    const bool refract = g_cfg.refraction > 0.0f && ensureSceneCopy(sd);
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE copyCpu = srvCpu;
+        copyCpu.ptr += g_gpu.srvStride;
+        D3D12_SHADER_RESOURCE_VIEW_DESC cs{};
+        cs.Format = DXGI_FORMAT_R11G11B10_FLOAT;
+        cs.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        cs.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        cs.Texture2D.MipLevels = 1;
+        // without refraction the slot still needs a valid view: a null one (never read, waves.w = 0)
+        g_gpu.device->CreateShaderResourceView(refract ? g_gpu.sceneCopy : nullptr, &cs, copyCpu);
+    }
     D3D12_RENDER_TARGET_VIEW_DESC rv{};
     rv.Format = DXGI_FORMAT_R11G11B10_FLOAT;
     rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
@@ -1534,7 +2509,12 @@ void drawWater(void* ctx, void* res)
     const float ds = g_cfg.distanceScale;
     const float gain = g_cfg.inscatterScale;
     const float sky = g_cfg.surfaceBrightness * v.surfaceGain * v.daylight;
-    const float seconds = static_cast<float>(GetTickCount64() % 3600000ull) / 1000.0f;
+    static LARGE_INTEGER qpcFreq{};
+    if (!qpcFreq.QuadPart) QueryPerformanceFrequency(&qpcFreq);
+    LARGE_INTEGER qpcNow{};
+    QueryPerformanceCounter(&qpcNow);
+    const float seconds = static_cast<float>(
+        static_cast<double>(qpcNow.QuadPart % (qpcFreq.QuadPart * 3600)) / static_cast<double>(qpcFreq.QuadPart));
     // wind (0..1; unknown = a light breeze): bigger, faster, steeper waves
     const float wind = (v.wind >= 0.0f ? v.wind : 0.3f) * g_cfg.windEffect + (1.0f - g_cfg.windEffect) * 0.3f;
     const float size = 0.7f + 1.3f * wind;
@@ -1553,13 +2533,21 @@ void drawWater(void* ctx, void* res)
         std::fmod(cam.pos[0], 1000.0f), std::fmod(cam.pos[1], 1000.0f), static_cast<float>(sd.Width),
         static_cast<float>(sd.Height),
         g_cfg.surfaceBlend, cam.ok ? 1.0f : 0.0f, steep, speed,
-        1.0f / (g_cfg.waveSize * size), v.windDir[0], v.windDir[1], 0.0f,
+        1.0f / (g_cfg.waveSize * size), v.windDir[0], v.windDir[1], refract ? g_cfg.refraction : 0.0f,
     };
     const D3D12_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(sd.Width), static_cast<float>(sd.Height), 0.0f, 1.0f };
     const D3D12_RECT sc{ 0, 0, static_cast<LONG>(sd.Width), static_cast<LONG>(sd.Height) };
 
     t_ours = true;
-    transition(cl, scene, kSceneState, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    if (refract) {   // the scene as it is before our pass, for the refracted view through the surface
+        transition(cl, scene, kSceneState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        transition(cl, g_gpu.sceneCopy, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        cl->CopyResource(g_gpu.sceneCopy, scene);
+        transition(cl, g_gpu.sceneCopy, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        transition(cl, scene, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    } else {
+        transition(cl, scene, kSceneState, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    }
     cl->SetDescriptorHeaps(1, &g_gpu.srvHeap);
     cl->SetPipelineState(g_gpu.pso);
     cl->SetGraphicsRootSignature(g_gpu.root);

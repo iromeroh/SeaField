@@ -1,9 +1,11 @@
 #include "underwater_fx.h"
 
+#include "fauna.h"
 #include "planet_life.h"
 #include "render_fx.h"
 
 #include "RE/P/PlayerCamera.h"
+#include "RE/A/ActorValues.h"
 #include "RE/P/PlayerCharacter.h"
 #include "RE/S/Sky.h"
 #include "RE/T/TESForm.h"
@@ -664,6 +666,109 @@ bool directCameraDepth(float& depth, float& waterZ)
     return true;
 }
 
+// --- the HUD oxygen bar shows the breath left (main thread) ---
+// The game's own drowning keeps a hidden breath timer (research/FINDINGS.md "Drowning"): actor->currentProcess
+// (+0x228) -> +0x10 -> +0x3E0, seconds left, refilled out of water, not counting with WaterBreathing (helmet:
+// PD_HelmetAir). While it counts down, the Oxygen actor value is held at the same fraction, so the bar empties exactly
+// when the game starts the drowning damage; on surfacing the game regenerates it as after a sprint.
+float breathLeft(void* player, bool& ok)
+{
+    __try {
+        const auto base = reinterpret_cast<std::uint64_t>(player);
+        const auto process = *reinterpret_cast<const std::uint64_t*>(base + 0x228);
+        const auto high = process ? *reinterpret_cast<const std::uint64_t*>(process + 0x10) : 0;
+        ok = high != 0;
+        return high ? *reinterpret_cast<const float*>(high + 0x3E0) : 0.0f;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+        return 0.0f;
+    }
+}
+
+// Through the game's own Papyrus natives (CommonLib's ActorValueOwner calls faulted on 1.16.244, 2026-11-27):
+// ObjectReference.GetValue (ID 118329) float (vm, stack, ref, av); DamageValue (ID 118265) void (vm, stack, ref, av,
+// amount; the native takes |amount| and damages).
+using GetValueFn = float (*)(void* vm, std::uint32_t stack, void* ref, void* av);
+using DamageValueFn = void (*)(void* vm, std::uint32_t stack, void* ref, void* av, float amount);
+
+bool oxygenNow(GetValueFn get, void* player, void* oxygen, float& value)
+{
+    __try {
+        value = get(nullptr, 0, player, oxygen);
+        return std::isfinite(value);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool damageOxygen(DamageValueFn damage, void* player, void* oxygen, float amount)
+{
+    __try {
+        damage(nullptr, 0, player, oxygen, amount);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void syncOxygenBar()
+{
+    static float fullBreath = 0.0f;   // learned out of water (fActorSwimBreathTime, perks included)
+    static float fullOxygen = 0.0f;   // the bar's value while breath is full
+    static GetValueFn get = nullptr;
+    static DamageValueFn damage = nullptr;
+    static void* oxygen = nullptr;
+    static bool failed = false;
+    static bool logged = false;
+    if (!g_config.oxygenBar || failed) return;
+    if (!get) {
+        try {
+            get = reinterpret_cast<GetValueFn>(REL::Relocation<std::uintptr_t>{ REL::ID(118329) }.address());
+            damage = reinterpret_cast<DamageValueFn>(REL::Relocation<std::uintptr_t>{ REL::ID(118265) }.address());
+        } catch (...) {
+            failed = true;
+            g_logger->warn("[air] oxygen bar: natives unavailable (Address Library)");
+            return;
+        }
+        oxygen = RE::TESForm::LookupByID(0x2D5);   // AVIF Oxygen
+        if (!oxygen) {
+            failed = true;
+            g_logger->warn("[air] oxygen bar: Oxygen actor value not found");
+            return;
+        }
+    }
+    auto* player = RE::PlayerCharacter::GetSingleton();
+    if (!player) return;
+    bool ok = false;
+    const float breath = breathLeft(player, ok);
+    if (!ok || !std::isfinite(breath)) return;
+    if (breath > fullBreath) fullBreath = breath;
+    float now = 0.0f;
+    if (!oxygenNow(get, player, oxygen, now)) {
+        failed = true;
+        g_logger->warn("[air] oxygen bar: GetValue failed; bar left to the game");
+        return;
+    }
+    if (fullBreath < 1.0f || breath >= fullBreath - 0.05f) {   // not counting down: the game's bar as usual
+        if (now > fullOxygen) fullOxygen = now;
+        return;
+    }
+    if (fullOxygen <= 0.0f) fullOxygen = now;
+    const float want = fullOxygen * (std::max)(0.0f, breath / fullBreath);
+    if (now > want + 0.01f && !damageOxygen(damage, player, oxygen, now - want)) {
+        failed = true;
+        g_logger->warn("[air] oxygen bar: DamageValue failed; bar left to the game");
+        return;
+    }
+    if (!logged) {
+        logged = true;
+        char line[200];
+        std::snprintf(line, sizeof(line), "[air] oxygen bar follows the breath: %.1f of %.1f s left, oxygen %.1f -> %.1f of %.1f",
+                      breath, fullBreath, now, want, fullOxygen);
+        g_logger->info(line);
+    }
+}
+
 // --- per-frame logic (main thread) ---
 
 bool resolveImod()
@@ -844,8 +949,9 @@ void publishWaterView(float depth)
             v.windDir[1] = dir[1];
         }
     }
-    if (v.strength > 0.0f) {
-        v.fauna = PlanetLife::faunaLevel(*g_logger);   // cached per planet
+    if (v.strength > 0.0f) {   // the planet: its fauna level and its endemic species (asked again only on a cell change)
+        v.fauna = PlanetLife::faunaLevel(*g_logger);
+        v.planet = PlanetLife::planetId();
     }
     RenderFx::publish(v);
 
@@ -865,6 +971,7 @@ void publishWaterView(float depth)
 
 void frame()
 {
+    syncOxygenBar();
     const ULONGLONG now = GetTickCount64();
     const float dt = g_fx.lastFrame ? (std::min)(0.1f, (now - g_fx.lastFrame) / 1000.0f) : 0.016f;
     g_fx.lastFrame = now;
