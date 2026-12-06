@@ -909,6 +909,65 @@ bool currentWind(float& strength, float dir[2])
     return true;
 }
 
+bool playerPosition(float out[3])
+{
+    __try {
+        auto* player = RE::PlayerCharacter::GetSingleton();
+        if (!player) return false;
+        out[0] = player->data.location.x;
+        out[1] = player->data.location.y;
+        out[2] = player->data.location.z;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// The helmet light: the player's animation graph bool bHelmetLightIsOn (the game's own setter, ID 101156, keeps it):
+// actor +0x60 is the animation graph holder, its vfunc +0xA0 reads a graph bool by name; the name is the game's
+// BSFixedString at ID 889180 (research/FINDINGS.md "Helmet light").
+using GraphBoolFn = bool (*)(void* holder, const void* name, bool* out);
+
+bool readGraphBool(void* player, const void* name, bool& value)
+{
+    __try {
+        auto* holder = static_cast<std::uint8_t*>(player) + 0x60;
+        auto* vtbl = *reinterpret_cast<void***>(holder);
+        auto fn = reinterpret_cast<GraphBoolFn>(vtbl[0xA0 / 8]);
+        bool out = false;
+        if (!fn(holder, name, &out)) return false;
+        value = out;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool helmetLightOn()
+{
+    static const void* name = nullptr;
+    static bool failed = false;
+    if (failed) return false;
+    if (!name) {
+        try {
+            name = reinterpret_cast<const void*>(REL::Relocation<std::uintptr_t>{ REL::ID(889180) }.address());
+        } catch (...) {
+            failed = true;
+            g_logger->warn("[lamp] helmet light name unavailable (Address Library): lamp off");
+            return false;
+        }
+    }
+    auto* player = RE::PlayerCharacter::GetSingleton();
+    bool on = false;
+    if (!player || !readGraphBool(player, name, on)) return false;
+    static int last = -1;
+    if (static_cast<int>(on) != last && g_config.diagnostics) {
+        last = on;
+        g_logger->info(on ? "[lamp] helmet light on" : "[lamp] helmet light off");
+    }
+    return on;
+}
+
 // Water shader state for the render thread (render_fx.h).
 void publishWaterView(float depth)
 {
@@ -916,6 +975,8 @@ void publishWaterView(float depth)
     RenderFx::WaterView v;
     v.strength = g_fx.presence;
     v.cameraDepth = (std::max)(0.0f, depth);
+    v.playerOk = playerPosition(v.player);   // seabed samples must not land on the diver (render_fx.cpp)
+    v.helmetLight = v.strength > 0.0f && helmetLightOn();
 
     float L[3];
     float hour = -1.0f;

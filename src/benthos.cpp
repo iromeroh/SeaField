@@ -48,10 +48,6 @@ struct Being
     float turn = 0.0f;
     std::uint32_t id = 0;
     bool settled = false;   // fitted onto the visible seabed at least once
-    bool confirmed = true;  // near the surface: shown only once its ground has been measured still (not waves)
-    int stillChecks = 0;    // still measurements so far
-    float checkTimer = 0.0f;   // seconds to the next stillness measurement
-    float checkAge = 0.0f;     // seconds spent unconfirmed (given up after kConfirmTimeout)
     int snapTries = 0;
     float snapTimer = 0.0f; // crawlers: seconds to the next ground check
     float fitDistance = 0.0f;   // camera distance of the last fit (terrain gains detail as the diver approaches)
@@ -74,22 +70,27 @@ std::vector<Being> g_beings;
 float g_clock = 0.0f;
 float g_lastSpawn = -10.0f;
 int g_target = 0;
-float g_surfaceZ = 0.0f;
 
-// Rough seas draw the waves into the depth buffer, and a wave face can pass for seabed (Volii, 2026-11-28: placed
-// 2.4..3.7 m deep with the camera above, then dragged along by refits). Real seabed does not move: in the top
-// kWaveZone metres a new being stays hidden until kStillChecks measurements kStillGap seconds apart each found its
-// ground within kStillTolerance; a being there whose ground moves by more than kMovedTolerance is removed.
-constexpr float kWaveZone = 8.0f;
-constexpr int kStillChecks = 3;
-constexpr float kStillGap = 0.5f;
-constexpr float kStillTolerance = 0.15f;
-constexpr float kMovedTolerance = 0.25f;
-constexpr float kConfirmTimeout = 8.0f;
+// How deep the seabed is around the diver, from the seabed samples (median of the recent hits; also sampled, a few
+// at a time, while the population is complete): jellies keep away from shallow water (render_fx.cpp).
+struct FloorHit
+{
+    float depth = 0.0f;   // below the surface (m)
+    ULONGLONG at = 0;
+};
+FloorHit g_floor[32];
+float g_player[3]{};
+bool g_playerKnown = false;
 
-int g_waveRejects = 0;   // beings dropped because their ground moved (log)
-
-bool inWaveZone(const Being& b) { return g_surfaceZ - b.p[2] < kWaveZone; }
+// on or around the diver's body: within 2.5 m sideways, from 1 m below the feet to 3 m above them
+bool nearPlayer(const float at[3])
+{
+    if (!g_playerKnown) return false;
+    const float dx = at[0] - g_player[0], dy = at[1] - g_player[1], dz = at[2] - g_player[2];
+    return dx * dx + dy * dy < 2.5f * 2.5f && dz > -1.0f && dz < 3.0f;
+}
+int g_floorNext = 0;
+ULONGLONG g_lastFloorSample = 0;
 
 // Species `index` of the planet's seabed animals of `kind`: always the same (life_common.h "endemic species").
 Species makeSpecies(int kind, int index)
@@ -166,13 +167,20 @@ void tangent(const float n[3], float a, float out[3])
     for (int c = 0; c < 3; ++c) out[c] = t1[c] * std::cos(a) + t2[c] * std::sin(a);
 }
 
-void spawnColony(const float at[3], const float n[3], float camDist)
+void spawnColony(const float at[3], const float n[3], float camDist, float depth)
 {
     Life::Rng& r = g_rng;
-    // kind weights: polyp 35, sea pen 15, starfish 25, sea cucumber 25; crawlers only farther out (no pop-in)
+    // kind weights: polyp 35, sea pen 15, starfish 25, sea cucumber 25 at 12 m; starfish favour the bright shallows
+    // where their colours show (40 at 4 m or less, 15 at 20 m or more), the difference taken from or given to the
+    // polyps; crawlers only farther out (no pop-in)
+    const float shallow = 1.0f - std::clamp((depth - 4.0f) / 16.0f, 0.0f, 1.0f);   // 1 at <= 4 m, 0 at >= 20 m
+    const float star = 15.0f + 25.0f * shallow;
+    const float polyp = 60.0f - star;
     float pick = r.next() * 100.0f;
-    int kind = pick < 35.0f ? Benthos::kPolyp : pick < 50.0f ? Benthos::kSeaPen : pick < 75.0f ? Benthos::kStarfish
-                                                                                                 : Benthos::kCucumber;
+    int kind = pick < polyp ? Benthos::kPolyp
+             : pick < polyp + 15.0f ? Benthos::kSeaPen
+             : pick < polyp + 15.0f + star ? Benthos::kStarfish
+                                           : Benthos::kCucumber;
     if (!(kind == Benthos::kPolyp || kind == Benthos::kSeaPen) && camDist < 10.0f) kind = Benthos::kPolyp;
     static const int fewest[4] = { 2, 1, 2, 1 }, richest[4] = { 4, 3, 4, 3 };
     const int species = Life::pickSpecies(
@@ -205,7 +213,6 @@ void spawnColony(const float at[3], const float n[3], float camDist)
         b.turn = r.range(0.0f, 2.0f * kPi);
         b.retract = 1.0f / r.range(0.2f, 0.5f);
         b.id = ++g_nextId;
-        b.confirmed = !inWaveZone(b);
         b.emerge = 1.0f / r.range(2.0f, 4.0f);
         if (still) {   // appear tucked into the sand and come out
             b.ext = 0.0f;
@@ -288,7 +295,6 @@ int Benthos::update(const float camPos[3], float surfaceZ, float dt, float life,
     if (std::find(g_cfg.skipPlanets.begin(), g_cfg.skipPlanets.end(), Life::worldSeed()) != g_cfg.skipPlanets.end()) {
         g_target = 0;   // [Seabed] skip_planets
     }
-    g_surfaceZ = surfaceZ;
     if (g_target <= 0) {
         g_beings.clear();
         return 0;
@@ -304,9 +310,6 @@ int Benthos::update(const float camPos[3], float surfaceZ, float dt, float life,
     const float keep = std::clamp(2.0f * hideDistance, 40.0f, 120.0f);
     g_beings.erase(std::remove_if(g_beings.begin(), g_beings.end(),
                                   [&](const Being& b) { return distTo(b, camPos) > keep; }),
-                   g_beings.end());
-    g_beings.erase(std::remove_if(g_beings.begin(), g_beings.end(),
-                                  [](const Being& b) { return b.stillChecks < 0 || (!b.confirmed && b.checkAge > kConfirmTimeout); }),
                    g_beings.end());
     while (static_cast<int>(g_beings.size()) > g_target) {
         auto farthest = std::max_element(g_beings.begin(), g_beings.end(), [&](const Being& a, const Being& b) {
@@ -327,11 +330,6 @@ int Benthos::update(const float camPos[3], float surfaceZ, float dt, float life,
             b.up[c] += (b.wantUp[c] - b.up[c]) * k;
         }
         normalize3(b.up);
-        if (!b.confirmed) {
-            b.checkAge += dt;
-            if (b.checkTimer > 0.0f) b.checkTimer -= dt;
-            continue;   // not drawn until its ground is known to be still
-        }
         if (n >= max) continue;
         Instance& o = out[n++];
         for (int c = 0; c < 3; ++c) {
@@ -357,8 +355,13 @@ int Benthos::update(const float camPos[3], float surfaceZ, float dt, float life,
 
 int Benthos::buildSamples(float* out4, int max, std::uint32_t)
 {
-    if (static_cast<int>(g_beings.size()) >= g_target) return 0;   // enough life here: no sampling
-    const int n = (std::min)(max, kSamples);
+    int n = (std::min)(max, kSamples);
+    if (static_cast<int>(g_beings.size()) >= g_target) {   // enough life here: a few, for the seabed depth only
+        const ULONGLONG now = GetTickCount64();
+        if (now - g_lastFloorSample < 500) return 0;
+        g_lastFloorSample = now;
+        n = (std::min)(n, 8);
+    }
     for (int i = 0; i < n; ++i) {
         float* o = out4 + 4 * i;
         o[0] = g_rng.range(-0.95f, 0.95f);
@@ -376,15 +379,14 @@ int Benthos::buildSnaps(float* out4, int max, std::uint32_t tag)
     sf.tag = tag;
     const int limit = (std::min)(max, kSnaps);
     // new beings first, then refits as the diver approaches (the terrain gains detail), then crawlers that are due
-    for (int pass = 0; pass < 4 && sf.count < limit; ++pass) {
+    for (int pass = 0; pass < 3 && sf.count < limit; ++pass) {
         for (Being& b : g_beings) {
             if (sf.count >= limit) break;
             const float d = distTo(b, g_camera);
             bool want = false;
             if (pass == 0) want = !b.settled;
-            else if (pass == 1) want = b.settled && !b.confirmed && b.checkTimer <= 0.0f;
-            else if (pass == 2) want = b.settled && b.confirmed && d > 1.0f && d < 0.6f * b.fitDistance;
-            else want = b.settled && b.confirmed && !sessile(b) && b.snapTimer <= 0.0f;
+            else if (pass == 1) want = b.settled && d > 1.0f && d < 0.6f * b.fitDistance;
+            else want = b.settled && !sessile(b) && b.snapTimer <= 0.0f;
             if (!want) continue;
             float* o = out4 + 4 * sf.count;
             for (int c = 0; c < 3; ++c) {
@@ -393,9 +395,8 @@ int Benthos::buildSnaps(float* out4, int max, std::uint32_t tag)
             }
             o[3] = 2.0f;   // a land probe that also returns the seabed's normal
             sf.id[sf.count++] = b.id;
-            if (pass == 1) b.checkTimer = kStillGap;
-            if (pass == 2) b.fitDistance = d;   // don't ask again until much closer
-            if (pass == 3) b.snapTimer = 2.0f;
+            if (pass == 1) b.fitDistance = d;   // don't ask again until much closer
+            if (pass == 2) b.snapTimer = 2.0f;
         }
     }
     return sf.count;
@@ -412,22 +413,10 @@ void Benthos::readSnaps(const float* results4, int count, const float camAt[3], 
             if (b.id != sf.id[i]) continue;
             if (r[0] == 0.0f) break;   // not on screen: try again later
             const float scene = r[1], dist = Life::len3(sf.rel[i]);
-            const float off = std::fabs(scene - dist);
-            if (b.settled && inWaveZone(b)) {   // the stillness test (waves move, seabed doesn't)
-                if (!b.confirmed) {
-                    if (off > kStillTolerance) {
-                        b.stillChecks = -1;   // its ground moved: a wave; removed in update
-                        ++g_waveRejects;
-                        break;
-                    }
-                    if (++b.stillChecks >= kStillChecks) b.confirmed = true;
-                } else if (off > kMovedTolerance) {
-                    b.stillChecks = -1;
-                    ++g_waveRejects;
-                    break;
-                }
-            }
-            if (dist > 1e-3f && off < 0.6f) {
+            const float k0 = dist > 1e-3f ? scene / dist : 1.0f;
+            const float onRay[3] = { camAt[0] + sf.rel[i][0] * k0, camAt[1] + sf.rel[i][1] * k0, camAt[2] + sf.rel[i][2] * k0 };
+            if (nearPlayer(onRay)) break;   // the diver is in the way: try again later
+            if (dist > 1e-3f && std::fabs(scene - dist) < 0.6f) {
                 const float k = scene / dist - 1.0f;   // onto the seabed along the camera ray, gliding
                 for (int c = 0; c < 3; ++c) b.pending[c] += sf.rel[i][c] * k;
                 if (r[2] >= 0.0f) {   // the seabed's tilt there
@@ -475,15 +464,14 @@ void Benthos::placementReport(float surfaceZ, char* out, int size)
     if (pl.n > 0) {
         std::snprintf(out, size,
                       "[seabed] %d colonies placed: %.1f..%.1f m below the surface (camera %.1f..%.1f m), %.0f..%.0f m "
-                      "away, normal z %.2f..%.2f; beings now %.1f..%.1f m below the surface; %d dropped as waves",
+                      "away, normal z %.2f..%.2f; beings now %.1f..%.1f m below the surface; seabed ~%.1f m",
                       pl.n, pl.shallow, pl.deep, pl.camShallow, pl.camDeep, pl.closest, pl.farthest, pl.steepest, pl.flattest,
-                      g_beings.empty() ? 0.0f : lo, g_beings.empty() ? 0.0f : hi, g_waveRejects);
+                      g_beings.empty() ? 0.0f : lo, g_beings.empty() ? 0.0f : hi, Benthos::floorDepth());
     } else {
-        std::snprintf(out, size, "[seabed] no colonies placed; beings now %.1f..%.1f m below the surface; %d dropped as waves",
-                      g_beings.empty() ? 0.0f : lo, g_beings.empty() ? 0.0f : hi, g_waveRejects);
+        std::snprintf(out, size, "[seabed] no colonies placed; beings now %.1f..%.1f m below the surface; seabed ~%.1f m",
+                      g_beings.empty() ? 0.0f : lo, g_beings.empty() ? 0.0f : hi, Benthos::floorDepth());
     }
     g_placed = Placements{};
-    g_waveRejects = 0;
 }
 
 void Benthos::kindCounts(int out[4])
@@ -492,8 +480,37 @@ void Benthos::kindCounts(int out[4])
     for (const Being& b : g_beings) ++out[b.sp.kind & 3];
 }
 
+void Benthos::setPlayer(const float pos[3], bool known)
+{
+    for (int c = 0; c < 3; ++c) g_player[c] = pos[c];
+    g_playerKnown = known;
+}
+
+float Benthos::floorDepth()
+{
+    const ULONGLONG now = GetTickCount64();
+    float depths[32];
+    int n = 0;
+    for (const FloorHit& h : g_floor) {
+        if (h.at && now - h.at < 8000) depths[n++] = h.depth;
+    }
+    if (n < 6) return -1.0f;
+    std::nth_element(depths, depths + n / 2, depths + n);
+    return depths[n / 2];
+}
+
 void Benthos::readSamples(const float* results4, int count, const float camAt[3], float surfaceZ)
 {
+    // every seabed hit within 40 m tells how deep the seabed is around the diver
+    for (int k = 0; k < count; ++k) {
+        const float* r = results4 + 4 * k;
+        if (!(r[3] >= 0.0f) || !std::isfinite(r[0] + r[1] + r[2])) continue;
+        const float z = camAt[2] + r[2];
+        const float hit[3] = { camAt[0] + r[0], camAt[1] + r[1], z };
+        if (nearPlayer(hit)) continue;
+        if (z > surfaceZ - 0.4f || (surfaceZ - z < 3.0f && z > camAt[2] - 0.3f) || Life::len3(r) > 40.0f) continue;
+        g_floor[g_floorNext++ % 32] = { surfaceZ - z, GetTickCount64() };
+    }
     if (count <= 0 || static_cast<int>(g_beings.size()) >= g_target || g_clock - g_lastSpawn < 0.25f) return;
     const int start = static_cast<int>(g_rng.next() * count);
     for (int k = 0; k < count; ++k) {
@@ -506,6 +523,7 @@ void Benthos::readSamples(const float* results4, int count, const float camAt[3]
         if (n[2] < 0.7f) continue;   // too steep
         const float at[3] = { camAt[0] + r[0], camAt[1] + r[1], camAt[2] + r[2] };
         if (at[2] > surfaceZ - 0.4f) continue;   // not under water
+        if (nearPlayer(at)) continue;            // the diver's own body
         // rough seas draw the waves into the depth buffer: seen from below, a wave face can pass for a seabed slope
         // (Volii, 2026-11-28: troughs to 2.7 m, normal z 0.7..0.9). Near the surface, only what is below the camera
         if (surfaceZ - at[2] < 3.0f && at[2] > camAt[2] - 0.3f) continue;
@@ -520,7 +538,7 @@ void Benthos::readSamples(const float* results4, int count, const float camAt[3]
             }
         }
         if (crowded) continue;
-        spawnColony(at, n, cd);
+        spawnColony(at, n, cd, surfaceZ - at[2]);
         g_lastSpawn = g_clock;
         Placements& pl = g_placed;
         ++pl.n;

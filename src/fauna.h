@@ -41,6 +41,10 @@ constexpr int kMaxProbes = 16 * kProbesPerShoal;
 void configure(const Config& config);
 const Config& config();
 
+// How far the water lets one see (m), every frame before update(): in murky water shoals keep closer to the diver
+// (their spawn distance shrinks to about half the visibility, never below 10 m or above spawn_distance).
+void setVisibility(float hideDistance);
+
 // Render thread, once per underwater frame. camPos world (m), surfaceZ world water height, forward the camera's view
 // direction (world, unit), dt seconds, life the planet's fauna level (0..1, < 0 unknown). Writes up to max
 // instances, returns the count.

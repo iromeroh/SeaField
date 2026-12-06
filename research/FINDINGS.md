@@ -249,3 +249,10 @@ Starfield 1.16.244, 2560x1600, no upscaler (TAA), DLSS Streamline loaded (comman
   Example: Weather_PartlyCloudy_C5_Clear (0C3044) -> WeatherPartlyCloudyTemplate (0E838C) -> ForceDataWindLight01.
   CONFIRMED in game 2026-11-16: live read `weather 000C3044 force 0013094E speed 0.25 angle 90` (WTHS +0x280 ->
   FORC +0x40 angle, +0x48 speed).
+
+## Helmet light (2026-12-04)
+The player's helmet light state is an animation graph variable: bHelmetLightIsOn (BSFixedString global, Address
+Library ID 889180, 0x145E8A528 on 1.16.244). Read it through the actor's animation graph holder at actor +0x60,
+virtual +0xA0 = GetGraphVariableBool(holder, const BSFixedString& name, bool* out) -> found. The game's setter
+(ID 101156, 0x14194A010) takes (actor, bool) and compares against the variable first. Strings nearby:
+HelmetLightOn / HelmetLightOff (BSFixedStrings at 0x145EAE150 / 158), fHelmetLightRadiusThreshold:Shadows.

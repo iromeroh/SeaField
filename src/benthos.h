@@ -18,6 +18,7 @@ struct Config
     float hideDistance{ 3.0f };    // metres: polyps and sea pens closer than this pull into the sand
     float glow{ 1.0f };            // bioluminescence multiplier (tentacle tips, mostly at night and depth)
     float brightness{ 1.0f };      // lighting multiplier
+    float shadows{ 1.0f };         // shadows they cast on the seabed (0 = none)
     // planets (form IDs) without seabed life: rough seas there draw their waves into the depth buffer, which
     // passes for seabed (Volii Alpha, Neon's planet)
     std::vector<std::uint32_t> skipPlanets{ 0x0005E3A5 };
@@ -56,6 +57,15 @@ void readSamples(const float* results4, int count, const float camAt[3], float s
 // is in front of or behind the visible seabed by less than 0.6 m is moved onto it along the camera ray.
 int buildSnaps(float* out4, int max, std::uint32_t tag);
 void readSnaps(const float* results4, int count, const float camAt[3], std::uint32_t tag);
+
+// The player character's position (feet, world), every frame before readSamples/readSnaps: the depth buffer holds
+// the diver too, and in deep water (no seabed in range) the diver's back passed for seabed 5 m from the camera
+// (2026-12-04, colonies following the diver down to 115 m). Samples and fits near the diver are ignored.
+void setPlayer(const float pos[3], bool known);
+
+// How deep the seabed is around the diver (median of the recent seabed samples, m below the surface); < 0: not
+// seen lately (open water, or too deep to see).
+float floorDepth();
 
 // Beings of each kind (polyp, sea pen, starfish, sea cucumber), for the log.
 void kindCounts(int out[4]);

@@ -2,6 +2,7 @@
 
 #include "life_common.h"
 
+#include <algorithm>
 #include <vector>
 
 #include <windows.h>
@@ -324,14 +325,29 @@ int Drifters::update(const float camPos[3], float surfaceZ, float hideDistance, 
     }
     const ULONGLONG now = GetTickCount64();
     static std::uint32_t world = 0xFFFFFFFFu;
-    const bool fresh = now - g_lastTick > 3000 || g_jellies.size() != static_cast<size_t>(target) ||
-                       world != Life::worldSeed();
+    const bool fresh = now - g_lastTick > 3000 || g_jellies.empty() || world != Life::worldSeed();
     g_lastTick = now;
     world = Life::worldSeed();
     if (fresh) {
         g_jellies.assign(target, Jelly{});
         for (Jelly& j : g_jellies) spawn(j, camPos, surfaceZ, hideDistance, true);
         dt = 0.0f;
+    } else if (g_jellies.size() < static_cast<size_t>(target)) {
+        // more wanted (deeper water): one at a time, out of sight
+        static ULONGLONG lastAdd = 0;
+        if (now - lastAdd > 1500) {
+            lastAdd = now;
+            g_jellies.emplace_back();
+            spawn(g_jellies.back(), camPos, surfaceZ, hideDistance, false);
+        }
+    } else if (g_jellies.size() > static_cast<size_t>(target)) {
+        // fewer wanted (shallow water): only one the water already hides goes
+        const float hidden = 0.7f * (std::min)(hideDistance, 45.0f);
+        auto it = std::find_if(g_jellies.begin(), g_jellies.end(), [&](const Jelly& j) {
+            const float d[3] = { j.p[0] - camPos[0], j.p[1] - camPos[1], j.p[2] - camPos[2] };
+            return Life::len3(d) > hidden;
+        });
+        if (it != g_jellies.end()) g_jellies.erase(it);
     }
     dt = std::clamp(dt, 0.0f, 0.1f);
     g_clock += dt;

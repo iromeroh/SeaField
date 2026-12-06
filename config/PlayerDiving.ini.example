@@ -103,6 +103,8 @@ surface_blend = 0.85
 ; what is above the surface (piers, ships, the shore) wavers and shimmers with the waves when seen from
 ; below, as through water: 0 = off, 1 = normal, 2 = strong
 refraction = 1.0
+; the helmet light reveals the true colours of the creatures up close (0 = off, 1 = normal, 2 = strong)
+lamp = 1.0
 ; brightness of the sun's glare through the surface
 glint = 20
 ; --- surface waves seen from below (they follow the weather's wind) ---
@@ -119,6 +121,8 @@ wind_effect = 1.0
 shafts = 0.8
 ; pattern size: higher = thinner, more numerous shafts (per metre)
 shaft_scale = 0.15
+; piers, cliffs and hulls above the water cut the shafts (only what is on screen; 0 = off)
+shaft_shadows = 1.0
 ; technical: fallback for the camera's near plane in metres (normally read from the game). Leave as is
 near_plane = 0.1
 
@@ -183,6 +187,8 @@ hide_distance = 3.0
 glow = 1.0
 ; lighting multiplier
 brightness = 1.0
+; shadows they cast on the seabed in sunlight, and a little darkening at their base (0 = none, 1 = normal)
+shadows = 1.0
 ; planets without seabed life, as planet form IDs (hex, comma-separated; empty = none). Rough seas there draw their
 ; waves where the seabed should be. Default: Volii Alpha (Neon's planet)
 skip_planets = 0005E3A5

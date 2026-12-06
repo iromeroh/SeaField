@@ -176,8 +176,10 @@ void applyShaderKey(const std::string& key, const std::string& value)
         else if (key == "surface_brightness") c.surfaceBrightness = std::stof(value);
         else if (key == "surface_blend") c.surfaceBlend = std::stof(value);
         else if (key == "refraction") c.refraction = std::stof(value);
+        else if (key == "lamp") c.lamp = std::stof(value);
         else if (key == "shafts") c.shafts = std::stof(value);
         else if (key == "shaft_scale") c.shaftScale = std::stof(value);
+        else if (key == "shaft_shadows") c.shaftShadows = std::stof(value);
         else if (key == "glint") c.glint = std::stof(value);
         else if (key == "wave_size") c.waveSize = std::stof(value);
         else if (key == "wave_speed") c.waveSpeed = std::stof(value);
@@ -236,6 +238,7 @@ void applyBenthosKey(const std::string& key, const std::string& value)
         else if (key == "hide_distance") c.hideDistance = std::stof(value);
         else if (key == "glow") c.glow = std::stof(value);
         else if (key == "brightness") c.brightness = std::stof(value);
+        else if (key == "shadows") c.shadows = std::stof(value);
         else if (key == "skip_planets") {   // comma-separated planet form IDs (hex)
             c.skipPlanets.clear();
             std::size_t at = 0;

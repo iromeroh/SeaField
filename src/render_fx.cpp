@@ -32,7 +32,9 @@ constexpr std::size_t kExecuteSlot = 7;
 constexpr int kSceneSlot = 2;
 constexpr int kDepthSlot = 6;
 constexpr UINT kRing = 64;
-constexpr UINT kFishConstants = 60;   // the water's 48 + fishParams + camOffset + lifeParams
+// the water's 48 + fishParams + camOffset (w: lamp strength) + lifeParams + lamp position; the root signature
+// holds at most 64 DWORDs, the descriptor table takes one
+constexpr UINT kFishConstants = 63;
 constexpr UINT kFishSlots = 8;        // upload ring of fish instance buffers (frames in flight, generously)
 constexpr UINT kFishVerts = 489;      // body 10 x 8 quads (480) + forked tail (6) + dorsal fin (3)
 constexpr UINT kFishTable = 6;        // per draw: depth, fish, probes, jellies, beings (SRV), results (UAV)
@@ -625,7 +627,7 @@ cbuffer Params : register(b0)
     float4 row3;
     float4 misc;         // x max distance, y time (s), z shafts 0..1, w shaft frequency (1/m)
     float4 camScreen;    // xy camera world xy (wrapped), z width, w height
-    float4 misc2;        // x surface blend 0..1, y camera ok (0/1), z wave steepness, w wave speed
+    float4 misc2;        // x surface blend 0..1, y camera ok (0 = no; else 1 + shaft shadow strength), z wave steepness, w wave speed
     float4 waves;        // x wave frequency multiplier, yz wind direction (world xy), w refraction strength (0 = off)
 };
 
@@ -675,6 +677,39 @@ float3 waveNormal(float2 p, float t, float amp)
 }
 // per-pixel offset in 0..1 (interleaved gradient noise), so the shaft march bands differ per pixel and TAA smooths them
 float ign(float2 px) { return frac(52.9829189 * frac(dot(px, float2(0.06711056, 0.00583715)))); }
+
+// Sunlight blocked above the water (piers, cliffs, hulls, rocks standing out), screen-space: from the point where a
+// shaft enters the water (camera-relative, on the surface), step towards the sun in air and look for geometry above
+// the surface in the way. The depth buffer has it wherever it shows on screen (through the surface from below);
+// off screen nothing is known and the light passes. misc2.y = 1 + strength (0 = no camera). 0 lit .. 1 blocked.
+float sunBlocked(float3 entry, float jitter)
+{
+    float strength = misc2.y - 1;
+    if (strength <= 0) return 0;
+    float2 sxy = sunDay.xy * 1.333;                    // back out of the water: sin(air) = 1.333 sin(water)
+    float s2 = dot(sxy, sxy);
+    float3 air = s2 < 0.98 ? float3(sxy, sqrt(1 - s2)) : normalize(float3(sxy, 0.14));
+    float l3 = length(row3.xyz);
+    float blocked = 0;
+    const float reach[4] = { 1.5, 4, 10, 24 };
+    [unroll] for (int j = 0; j < 4; ++j)
+    {
+        float len = reach[j] * (0.75 + 0.5 * jitter);
+        float3 q = entry + air * len;
+        float w = dot(row3.xyz, q);
+        if (w <= 0.05 * l3) continue;                   // behind the camera
+        float2 ndc = float2(dot(row0.xyz, q), dot(row1.xyz, q)) / w;
+        if (abs(ndc.x) >= 1 || abs(ndc.y) >= 1) continue;
+        int2 px = int2((ndc.x * 0.5 + 0.5) * camScreen.z, (0.5 - ndc.y * 0.5) * camScreen.w);
+        float raw = depthTex.Load(int3(px, 0));
+        if (raw <= 0) continue;
+        float zq = w / l3, zs = cNear.w / raw;          // view depths: the test point, the scene there
+        if (zs >= zq - 0.1 || zs < zq - (2 + len * 0.6)) continue;   // in front of it, and not far in front
+        if (q.z * (zs / zq) < inscDepth.w - 0.1) continue;          // that scene point is under water: no
+        blocked = 1;
+    }
+    return blocked * saturate(strength);
+}
 
 struct PSOut { float4 add : SV_Target0; float4 transmit : SV_Target1; };
 
@@ -726,17 +761,20 @@ PSOut PS(float4 pos : SV_Position)
     {
         float span = min(path, 30.0);
         float jitter = ign(pos.xy);
-        float acc = 0, wsum = 0;
+        float acc = 0, wsum = 0, lit = 1;
         [loop] for (int i = 0; i < 16; ++i)
         {
             float s = (i + jitter) / 16 * span;
             float3 p = d * s;                                       // relative to the camera
             float depthP = max(h0 - p.z, 0);
-            float2 entry = camScreen.xy + p.xy + sun.xy * (depthP / sun.z);
+            float2 shift = sun.xy * (depthP / sun.z);
+            float2 entry = camScreen.xy + p.xy + shift;
             float w = exp(-dot(c, 0.333.xxx) * s);                  // fades with distance from the eye
             float sharp = 1 / (1 + depthP * 0.05);                  // beams blur out with depth
             float f = focus(entry, misc.w, misc.y);
-            acc += (f - 0.2) * sharp * exp(-dot(kd, 0.333.xxx) * depthP) * w;
+            // something above the water in the sun's way: no beams there, and a little darker than open water
+            if ((i & 3) == 0) lit = 1 - sunBlocked(float3(p.xy + shift, h0), jitter);
+            acc += ((f - 0.2) * lit - 0.12 * (1 - lit)) * sharp * exp(-dot(kd, 0.333.xxx) * depthP) * w;
             wsum += w;
         }
         float beams = wsum > 0 ? acc / wsum : 0;
@@ -812,9 +850,10 @@ cbuffer Params : register(b0)
     float4 cNear;  float4 kdStr;  float4 inscDepth;  float4 sunDay;  float4 surfGlint;
     float4 row0;   float4 row1;   float4 row3;       float4 misc;    float4 camScreen;
     float4 misc2;  float4 waves;
-    float4 fishParams;   // x brightness, y shimmer, z probe tag
-    float4 camOffset;    // worldToCam rows 0, 1, 3 applied to the camera position (translation part)
+    float4 fishParams;   // x brightness, y shimmer, z probe tag, w seabed shadow strength
+    float4 camOffset;    // xyz worldToCam rows 0, 1, 3 applied to the camera position (translation), w lamp strength
     float4 lifeParams;   // x jelly glow, y seabed glow, z jelly brightness, w seabed brightness
+    float3 lampPos;      // the helmet light's position (camera-relative)
 };
 
 struct VSOut
@@ -835,6 +874,20 @@ float3 lightHue(float3 c, float3 down)
 {
     const float3 lum = float3(0.2126, 0.7152, 0.0722);
     return down * (dot(c, lum) / max(dot(down, lum), 1e-4));
+}
+// The helmet light: a white spot from the diver's head along the view. Its light loses colour on the way out
+// through the water (exp(-c * distance)); the way back to the eye is the usual fog. Up close it shows the true
+// colours that the blue-green daylight at depth hides.
+float3 lampLight(float3 N, float3 wpos)
+{
+    if (camOffset.w <= 0) return 0;
+    float3 toL = lampPos - wpos;
+    float dl = max(length(toL), 0.05);
+    float3 L = toL / dl;
+    float spot = dot(-L, normalize(row3.xyz));
+    float cone = smoothstep(0.78, 0.94, spot) + 0.12 * smoothstep(0.45, 0.78, spot);
+    float3 reach = exp(-cNear.xyz * dl) / (1 + 0.035 * dl * dl);
+    return camOffset.w * 3.0 * cone * reach * saturate(dot(N, L) * 0.8 + 0.2);
 }
 // Deep water: daylight fades (down = exp(-Kd * depth)), so life there shows by its own light. 0 above 8 m .. 1 at
 // 38 m below the surface.
@@ -860,6 +913,39 @@ float focus(float2 p, float freq, float t)
     return r * r * r * r;
 }
 float ign(float2 px) { return frac(52.9829189 * frac(dot(px, float2(0.06711056, 0.00583715)))); }
+
+// Sunlight blocked above the water (piers, cliffs, hulls, rocks standing out), screen-space: from the point where a
+// shaft enters the water (camera-relative, on the surface), step towards the sun in air and look for geometry above
+// the surface in the way. The depth buffer has it wherever it shows on screen (through the surface from below);
+// off screen nothing is known and the light passes. misc2.y = 1 + strength (0 = no camera). 0 lit .. 1 blocked.
+float sunBlocked(float3 entry, float jitter)
+{
+    float strength = misc2.y - 1;
+    if (strength <= 0) return 0;
+    float2 sxy = sunDay.xy * 1.333;                    // back out of the water: sin(air) = 1.333 sin(water)
+    float s2 = dot(sxy, sxy);
+    float3 air = s2 < 0.98 ? float3(sxy, sqrt(1 - s2)) : normalize(float3(sxy, 0.14));
+    float l3 = length(row3.xyz);
+    float blocked = 0;
+    const float reach[4] = { 1.5, 4, 10, 24 };
+    [unroll] for (int j = 0; j < 4; ++j)
+    {
+        float len = reach[j] * (0.75 + 0.5 * jitter);
+        float3 q = entry + air * len;
+        float w = dot(row3.xyz, q);
+        if (w <= 0.05 * l3) continue;                   // behind the camera
+        float2 ndc = float2(dot(row0.xyz, q), dot(row1.xyz, q)) / w;
+        if (abs(ndc.x) >= 1 || abs(ndc.y) >= 1) continue;
+        int2 px = int2((ndc.x * 0.5 + 0.5) * camScreen.z, (0.5 - ndc.y * 0.5) * camScreen.w);
+        float raw = depthTex.Load(int3(px, 0));
+        if (raw <= 0) continue;
+        float zq = w / l3, zs = cNear.w / raw;          // view depths: the test point, the scene there
+        if (zs >= zq - 0.1 || zs < zq - (2 + len * 0.6)) continue;   // in front of it, and not far in front
+        if (q.z * (zs / zq) < inscDepth.w - 0.1) continue;          // that scene point is under water: no
+        blocked = 1;
+    }
+    return blocked * saturate(strength);
+}
 float3 shaftsTo(float3 wpos, float2 px)
 {
     float3 sun = sunDay.xyz;
@@ -871,16 +957,19 @@ float3 shaftsTo(float3 wpos, float2 px)
     float3 kd = kdStr.xyz;
     float span = min(dist, 30.0);
     float jitter = ign(px);
-    float acc = 0, wsum = 0;
+    float acc = 0, wsum = 0, lit = 1;
     [loop] for (int i = 0; i < 16; ++i)
     {
         float s = (i + jitter) / 16 * span;
         float3 p = d * s;
         float depthP = max(h0 - p.z, 0);
-        float2 entry = camScreen.xy + p.xy + sun.xy * (depthP / sun.z);
+        float2 shift = sun.xy * (depthP / sun.z);
+        float2 entry = camScreen.xy + p.xy + shift;
         float w = exp(-dot(c, 0.333.xxx) * s);
         float sharp = 1 / (1 + depthP * 0.05);
-        acc += (focus(entry, misc.w, misc.y) - 0.2) * sharp * exp(-dot(kd, 0.333.xxx) * depthP) * w;
+        if ((i & 3) == 0) lit = 1 - sunBlocked(float3(p.xy + shift, h0), jitter);
+        acc += ((focus(entry, misc.w, misc.y) - 0.2) * lit - 0.12 * (1 - lit)) * sharp *
+               exp(-dot(kd, 0.333.xxx) * depthP) * w;
         wsum += w;
     }
     float beams = wsum > 0 ? acc / wsum : 0;
@@ -990,7 +1079,7 @@ float4 PS(VSOut i) : SV_Target
     }
     float3 ambient = lightHue(inscDepth.xyz * 0.5 + skyBelow * 0.12 * down * saturate(N.z * 0.5 + 0.5), down);
     float3 diffuse = lightHue(skyBelow * 0.35 * down, down) * saturate(dot(N, sun)) * day;
-    float3 col = albedo * (ambient + diffuse) * fishParams.x;
+    float3 col = albedo * (ambient + diffuse + lampLight(N, i.wpos)) * fishParams.x;
 
     // iridescent scales: a thin-film hue that shifts with the viewing angle, flashing where the flank mirrors the
     // sun or the bright surface
@@ -1058,7 +1147,7 @@ float3 litBy(float3 N, float3 wpos, float3 albedo)
     float3 sky = surfGlint.xyz;
     float3 ambient = lightHue(inscDepth.xyz * 0.5 + sky * 0.12 * down * saturate(N.z * 0.5 + 0.5), down);
     float3 diffuse = lightHue(sky * 0.35 * down, down) * saturate(dot(N, sunDay.xyz)) * sunDay.w;
-    return albedo * (ambient + diffuse);
+    return albedo * (ambient + diffuse + lampLight(N, wpos));
 }
 float3 fogged(float3 col, float3 wpos)
 {
@@ -1644,16 +1733,48 @@ float4 PSBeing(LifeOut i) : SV_Target
         float dots = step(0.8, hash2(floor(float2(i.uv.x * 14, i.uv.y * 4)) + b.colB.w * 13));
         albedo = lerp(b.colA.rgb, b.colB.rgb, dots * 0.8) * lerp(1.15, 0.85, frac(i.uv.y));
     }
+    else if (i.part == 1)
+        albedo = b.colB.rgb;   // feeding tentacles
     else
     {
-        // warts: raised bumps that tilt the normal and catch the light
-        float2 cell = float2(i.uv.x * 20, i.uv.y * 1.3);
-        float h = hash2(floor(cell) + b.colB.w * 7);
-        float warts = step(0.72, h);
-        float2 fc = frac(cell) - 0.5;
-        float3 tilt = float3(fc.x, fc.y, -fc.x * fc.y) * warts * 1.4;
-        N = normalize(N + tilt);
-        albedo = i.part == 1 ? b.colB.rgb : lerp(b.colA.rgb, b.colB.rgb, warts * 0.6);
+        // body: uv.x 0..1 along it, uv.y the angle around it (radians; underside where sin < 0)
+        float along = i.uv.x, around = i.uv.y / 6.28318;
+        // the species' pattern, from its colours (the same for every member): spots, lengthwise stripes or rings
+        float sp = frac(dot(b.colB.rgb, float3(12.9898, 78.233, 37.719)) * 43.758);
+        uint pat = (uint)(sp * 2.999);
+        float pattern;
+        if (pat == 0)   // irregular round spots, each animal its own layout
+        {
+            float2 g = float2(along * 11, around * 7);
+            float2 cell = floor(g), fc = frac(g);
+            float2 ctr = 0.25 + 0.5 * float2(hash2(cell + b.colB.w * 17), hash2(cell + b.colB.w * 17 + 5.3));
+            float rr = 0.14 + 0.18 * hash2(cell + 9.1);
+            pattern = smoothstep(rr, rr * 0.55, length(fc - ctr)) * step(0.3, hash2(cell + 2.7));
+        }
+        else if (pat == 1)   // stripes along the body, gently wavy
+        {
+            float st = sin(around * 6.28318 * (4 + floor(sp * 7) % 3) + sin(along * 9 + sp * 30) * 0.35);
+            pattern = smoothstep(0.15, 0.55, st);
+        }
+        else   // light and dark rings around the body
+        {
+            float rg = sin(along * (16 + 10 * frac(sp * 7)) + sin(around * 6.28318 + sp * 20) * 0.25);
+            pattern = smoothstep(-0.25, 0.35, rg);
+        }
+        albedo = lerp(b.colA.rgb, b.colB.rgb, pattern * 0.85);
+        // warts: round raised bumps (bump-mapped through the screen-space derivatives), paler at their tips
+        float2 gw = float2(along * 20, around * 10);
+        float2 cw = floor(gw), fw = frac(gw);
+        float2 cWart = 0.3 + 0.4 * float2(hash2(cw + b.colB.w * 3), hash2(cw + b.colB.w * 3 + 1.7));
+        float wart = smoothstep(0.32, 0.0, length(fw - cWart)) * step(0.45, hash2(cw + 4.4));
+        float3 dpx = ddx(i.wpos), dpy = ddy(i.wpos);
+        float hx = ddx(wart), hy = ddy(wart);
+        float3 r1 = cross(dpy, N), r2 = cross(N, dpx);
+        float det = dot(dpx, r1);
+        if (abs(det) > 1e-12) N = normalize(N - 0.004 * (hx * r1 + hy * r2) / det * sign(det));
+        albedo *= 1 + 0.25 * wart;
+        // the underside, resting on the seabed, is paler
+        albedo = lerp(albedo, albedo * 0.6 + 0.2, saturate(-sin(i.uv.y)) * 0.5);
     }
     float depthBelow = max(inscDepth.w - i.wpos.z, 0);
     float3 down = exp(-kdStr.xyz * depthBelow);
@@ -1697,6 +1818,23 @@ float3 rayAt(int2 px, out bool valid)
     return d * viewZ / max(dot(d, fwd), 1e-3);
 }
 
+// Ground, not the tip of a plant or a thin leaf: the depth 8 px around the point stays near the plane through it
+// (a seaweed tip has open water or the seabed metres behind it there). User, 2026-12-04: polyps on plant tips.
+bool groundLike(int2 px, float3 p0, float3 nrm)
+{
+    const int2 offs[4] = { int2(8, 0), int2(-8, 0), int2(0, 8), int2(0, -8) };
+    [unroll] for (int k = 0; k < 4; ++k)
+    {
+        bool v;
+        float3 q = rayAt(clamp(px + offs[k], int2(0, 0), int2(camScreen.zw) - 1), v);
+        if (!v) return false;
+        float3 dq = q - p0;
+        float l = length(dq);
+        if (l > 3 || abs(dot(dq, nrm)) > 0.05 + 0.25 * l) return false;
+    }
+    return true;
+}
+
 void PSProbe(ProbeOut i)
 {
     // (rayAt is defined above; the sample branch below and the ground fit use it)
@@ -1709,7 +1847,7 @@ void PSProbe(ProbeOut i)
         float3 p0 = rayAt(px, v0), p1 = rayAt(px + int2(3, 0), v1), p2 = rayAt(px + int2(0, 3), v2);
         float3 nrm = normalize(cross(p1 - p0, p2 - p0) + 1e-9);
         if (dot(nrm, -p0) < 0) nrm = -nrm;   // the side facing the camera
-        bool ok = v0 && v1 && v2 && nrm.z > 0.5 && length(p1 - p0) < 1 && length(p2 - p0) < 1;
+        bool ok = v0 && v1 && v2 && nrm.z > 0.5 && length(p1 - p0) < 1 && length(p2 - p0) < 1 && groundLike(px, p0, nrm);
         float packed = floor((nrm.x * 0.5 + 0.5) * 1023 + 0.5) * 1024 + floor((nrm.y * 0.5 + 0.5) * 1023 + 0.5);
         results[i.id] = float4(p0, ok ? packed : -1);
         return;
@@ -1736,12 +1874,111 @@ void PSProbe(ProbeOut i)
                 float3 q0 = rayAt(px, v0), q1 = rayAt(px + int2(3, 0), v1), q2 = rayAt(px + int2(0, 3), v2);
                 float3 nrm = normalize(cross(q1 - q0, q2 - q0) + 1e-9);
                 if (dot(nrm, -q0) < 0) nrm = -nrm;
-                bool ok = v0 && v1 && v2 && nrm.z > 0.3 && length(q1 - q0) < 1 && length(q2 - q0) < 1;
+                bool ok = v0 && v1 && v2 && nrm.z > 0.3 && length(q1 - q0) < 1 && length(q2 - q0) < 1 &&
+                          groundLike(px, q0, nrm);
                 r.z = ok ? floor((nrm.x * 0.5 + 0.5) * 1023 + 0.5) * 1024 + floor((nrm.y * 0.5 + 0.5) * 1023 + 0.5) : -1;
             }
         }
     }
     results[i.id] = r;
+}
+)"
+R"(
+// ---- seabed shadows (before the beings): each being darkens the seabed it hides from the sun ----
+// A ground-aligned quad per being covers its shadow; each pixel takes the seabed point from the scene depth and
+// tests whether its ray towards the (refracted) sun passes the being's rough shape: a capsule standing up (polyps,
+// sea pens), a flat disc (starfish) or a capsule lying along the body (sea cucumbers). Soft with distance, weighted
+// by the direct sunlight at that depth, faded by the water in front; plus a little contact darkening at the base.
+// Multiplicative blend: the output is the factor the scene keeps.
+struct ShadowOut { float4 pos : SV_Position; nointerpolation uint id : TEXCOORD0; };
+
+void beingCapsule(Being b, out float3 a, out float3 t, out float r)
+{
+    uint kind = (uint)(b.fwd.w + 0.5);
+    float S = b.pos.w, e = saturate(b.up.w);
+    float3 up = normalize(b.up.xyz);
+    float3 f = b.fwd.xyz - up * dot(b.fwd.xyz, up);
+    f = length(f) > 1e-4 ? normalize(f) : cross(up, float3(0, 1, 0));
+    a = b.pos.xyz;
+    if (kind == 0) { t = a + up * S * (0.3 + 0.7 * e); r = S * (0.2 + 0.25 * e); }
+    else if (kind == 1) { t = a + up * S * (0.3 + 0.7 * e); r = S * 0.12; }
+    else if (kind == 2) { t = a + up * S * 0.05; r = S * 0.75; }
+    else
+    {
+        float rc = b.shape.x * S;
+        a = b.pos.xyz + up * rc * 0.8 - f * S * 0.5;
+        t = b.pos.xyz + up * rc * 0.8 + f * S * 0.5;
+        r = rc;
+    }
+}
+
+ShadowOut VSShadow(uint vid : SV_VertexID, uint iid : SV_InstanceID)
+{
+    Being b = beings[iid];
+    float3 a, t;
+    float r;
+    beingCapsule(b, a, t, r);
+    float3 up = normalize(b.up.xyz), s1, s2;
+    basis(up, s1, s2);
+    float3 sun = normalize(sunDay.xyz);
+    float3 away = -(sun - up * dot(sun, up));                  // the shadow falls this way along the ground
+    float h = max(dot(a - b.pos.xyz, up), dot(t - b.pos.xyz, up)) + r;
+    float reach = min(h * length(away) / max(dot(sun, up), 0.25), 4 * h + r);
+    float3 dir = length(away) > 1e-4 ? normalize(away) : s1;
+    float3 c = b.pos.xyz + dir * reach * 0.5;
+    float half1 = reach * 0.5 + r * 2 + length(t - a) * 0.5 + 0.05;
+    float3 side = cross(up, dir);
+    const float2 corners[6] = { float2(-1, -1), float2(1, -1), float2(1, 1), float2(-1, -1), float2(1, 1), float2(-1, 1) };
+    float2 k = corners[vid % 6];
+    float3 w = c + dir * k.x * half1 + side * k.y * half1 + up * 0.02;
+    ShadowOut o;
+    o.pos = clipOf(w);
+    o.id = iid;
+    return o;
+}
+
+// closest distance between the ray p + d * u (u >= 0) and the segment a..t; tRay: u at that point
+float raySegment(float3 p, float3 d, float3 a, float3 t, out float tRay)
+{
+    float3 e = t - a, w0 = p - a;
+    float aa = dot(d, d), bb = dot(d, e), cc = dot(e, e), dd = dot(d, w0), ee = dot(e, w0);
+    float den = aa * cc - bb * bb;
+    float sc = den > 1e-8 ? (bb * ee - cc * dd) / den : 0;
+    float tc = den > 1e-8 ? (aa * ee - bb * dd) / den : (cc > 1e-8 ? ee / cc : 0);
+    tc = saturate(tc);
+    sc = max(sc, 0);
+    sc = max((dot(a + e * tc - p, d)) / max(aa, 1e-8), 0);
+    tRay = sc;
+    float3 q = a + e * tc, pr = p + d * sc;
+    return length(q - pr);
+}
+
+float4 PSShadow(ShadowOut i) : SV_Target
+{
+    bool valid;
+    float3 p = rayAt(int2(i.pos.xy), valid);
+    if (!valid) return 1;
+    Being b = beings[i.id];
+    float3 a, t;
+    float r;
+    beingCapsule(b, a, t, r);
+    float3 base = b.pos.xyz;
+    float near = length(p - base);
+    float h = length(t - a) + r;
+    if (near > 6 * h + 4 * r + 0.5) return 1;           // the pixel shows something else (in front, far behind)
+    float3 sun = normalize(sunDay.xyz);
+    // cast shadow: the sun ray from the seabed point passes through the shape (softer the farther it travels)
+    float u;
+    float dist = raySegment(p, sun, a, t, u);
+    float soft = r * 0.6 + 0.06 * u;
+    float cast = smoothstep(r + soft, r - soft * 0.5, dist) * step(0.02, u);
+    float depthP = max(inscDepth.w - p.z, 0);
+    float direct = sunDay.w * saturate(dot(exp(-kdStr.xyz * depthP), 0.333.xxx) * 1.3);
+    // contact darkening right at the base (ambient light blocked by the being)
+    float contact = smoothstep(r * 2.2 + 0.05, r * 0.5, length(p - lerp(a, t, 0.1)));
+    float s = max(cast * 0.6 * direct, contact * 0.35) * fishParams.w;
+    s *= dot(exp(-cNear.xyz * length(p)), 0.333.xxx) * kdStr.w + (1 - kdStr.w);   // the water in front hides it
+    return float4((1 - s).xxx, 1);
 }
 )";
 
@@ -1772,6 +2009,9 @@ struct Gpu
     ID3DBlob* beingPs = nullptr;
     ID3D12PipelineState* jellyPso = nullptr;
     ID3D12PipelineState* beingPso = nullptr;
+    ID3D12PipelineState* shadowPso = nullptr;
+    ID3DBlob* shadowVs = nullptr;
+    ID3DBlob* shadowPs = nullptr;
     ID3D12Resource* jellyUpload = nullptr;
     std::uint8_t* jellyMapped = nullptr;
     ID3D12Resource* beingUpload = nullptr;
@@ -1841,7 +2081,8 @@ bool compileShaders()
         g_gpu.fishFailed = !(fish("VS", "vs_5_0", &g_gpu.fishVs) && fish("PS", "ps_5_0", &g_gpu.fishPs) &&
                              fish("VSProbe", "vs_5_0", &g_gpu.probeVs) && fish("PSProbe", "ps_5_0", &g_gpu.probePs) &&
                              fish("VSJelly", "vs_5_0", &g_gpu.jellyVs) && fish("PSJelly", "ps_5_0", &g_gpu.jellyPs) &&
-                             fish("VSBeing", "vs_5_0", &g_gpu.beingVs) && fish("PSBeing", "ps_5_0", &g_gpu.beingPs));
+                             fish("VSBeing", "vs_5_0", &g_gpu.beingVs) && fish("PSBeing", "ps_5_0", &g_gpu.beingPs) &&
+                             fish("VSShadow", "vs_5_0", &g_gpu.shadowVs) && fish("PSShadow", "ps_5_0", &g_gpu.shadowPs));
     } else {
         g_gpu.fishFailed = true;
     }
@@ -2032,6 +2273,27 @@ bool createFishPipeline()
     jb.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN |
                                D3D12_COLOR_WRITE_ENABLE_BLUE;
     jp.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+    // seabed shadows: multiply the scene by the factor the pixel keeps; no depth
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC sp = pd;
+    sp.VS = { g_gpu.shadowVs->GetBufferPointer(), g_gpu.shadowVs->GetBufferSize() };
+    sp.PS = { g_gpu.shadowPs->GetBufferPointer(), g_gpu.shadowPs->GetBufferSize() };
+    auto& sb = sp.BlendState.RenderTarget[0];
+    sb.BlendEnable = TRUE;
+    sb.SrcBlend = D3D12_BLEND_ZERO;
+    sb.DestBlend = D3D12_BLEND_SRC_COLOR;
+    sb.BlendOp = D3D12_BLEND_OP_ADD;
+    sb.SrcBlendAlpha = D3D12_BLEND_ZERO;
+    sb.DestBlendAlpha = D3D12_BLEND_ONE;
+    sb.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+    sb.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN |
+                               D3D12_COLOR_WRITE_ENABLE_BLUE;
+    sp.DepthStencilState.DepthEnable = FALSE;
+    sp.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+    if (FAILED(dev->CreateGraphicsPipelineState(&sp, __uuidof(ID3D12PipelineState),
+                                                reinterpret_cast<void**>(&g_gpu.shadowPso)))) {
+        g_logger->error("[fauna] seabed shadow pipeline failed");
+        return false;
+    }
     if (FAILED(dev->CreateGraphicsPipelineState(&bp, __uuidof(ID3D12PipelineState),
                                                 reinterpret_cast<void**>(&g_gpu.beingPso))) ||
         FAILED(dev->CreateGraphicsPipelineState(&jp, __uuidof(ID3D12PipelineState),
@@ -2239,6 +2501,7 @@ void drawFish(GCL* cl, ID3D12Resource* depth, D3D12_CPU_DESCRIPTOR_HANDLE rtv, c
             const int* split = g_gpu.probeSplit[old];
             Fauna::readProbes(results, split[0], g_gpu.probeTag[old]);
             Drifters::readProbes(results + 4 * split[0], split[1], g_gpu.probeTag[old]);
+            Benthos::setPlayer(v.player, v.playerOk);
             Benthos::readSamples(results + 4 * (split[0] + split[1]), split[2], g_gpu.probeCam[old], surfaceZ);
             Benthos::readSnaps(results + 4 * (split[0] + split[1] + split[2]), split[3], g_gpu.probeCam[old],
                                g_gpu.probeTag[old]);
@@ -2251,8 +2514,14 @@ void drawFish(GCL* cl, ID3D12Resource* depth, D3D12_CPU_DESCRIPTOR_HANDLE rtv, c
     auto* fish = reinterpret_cast<Fauna::Instance*>(g_gpu.fishMapped) + static_cast<size_t>(ring) * Fauna::kMaxFish;
     auto* jelly = reinterpret_cast<Drifters::Instance*>(g_gpu.jellyMapped) + static_cast<size_t>(ring) * Drifters::kMax;
     auto* being = reinterpret_cast<Benthos::Instance*>(g_gpu.beingMapped) + static_cast<size_t>(ring) * Benthos::kMax;
+    Fauna::setVisibility(hide);
     const int fishCount = Fauna::config().enabled ? Fauna::update(cam.pos, surfaceZ, fwd, dt, v.fauna, fish, Fauna::kMaxFish) : 0;
-    const int jellyCount = Drifters::update(cam.pos, surfaceZ, hide, dt, life, jelly, Drifters::kMax);
+    // jellies keep to open water: a quarter of them where the seabed is 4 m deep or less, all from 20 m (waves wash
+    // them ashore; user, 2026-12-04)
+    const float seabedDepth = Benthos::floorDepth();
+    const float open = seabedDepth < 0.0f ? 1.0f : std::clamp((seabedDepth - 4.0f) / 16.0f, 0.0f, 1.0f);
+    const float jellyLife = life * (0.25f + 0.75f * open * open * (3.0f - 2.0f * open));
+    const int jellyCount = Drifters::update(cam.pos, surfaceZ, hide, dt, jellyLife, jelly, Drifters::kMax);
     const int beingCount = Benthos::update(cam.pos, surfaceZ, dt, life, hide, being, Benthos::kMax);
 
     const std::uint32_t tag = (frame & 0xFFFFFF) ? (frame & 0xFFFFFF) : 1;
@@ -2273,11 +2542,18 @@ void drawFish(GCL* cl, ID3D12Resource* depth, D3D12_CPU_DESCRIPTOR_HANDLE rtv, c
                                   static_cast<double>(row[2]) * cam.pos[2] + row[3]);
     };
     const float k0 = offset(cam.r0), k1 = offset(cam.r1), k3 = offset(cam.r3);
-    const float extra[12] = { Fauna::config().brightness, Fauna::config().shimmer, static_cast<float>(tag), 0.0f,
-                              k0, k1, k3, 0.0f,
+    const float extra[12] = { Fauna::config().brightness, Fauna::config().shimmer, static_cast<float>(tag),
+                              Benthos::config().shadows,
+                              k0, k1, k3, v.helmetLight ? g_cfg.lamp : 0.0f,
                               Drifters::config().glow, Benthos::config().glow, Drifters::config().brightness,
                               Benthos::config().brightness };
     std::memcpy(constants + kNumConstants, extra, sizeof(extra));
+    // the helmet light, from the diver's head (third person: the character, not the camera)
+    float* lampOut = constants + kNumConstants + 12;
+    for (int c = 0; c < 3; ++c) lampOut[c] = v.playerOk ? v.player[c] - cam.pos[c] + (c == 2 ? 1.6f : 0.0f) : 0.0f;
+    if (v.playerOk && lampOut[0] * lampOut[0] + lampOut[1] * lampOut[1] + lampOut[2] * lampOut[2] > 100.0f) {
+        lampOut[0] = lampOut[1] = lampOut[2] = 0.0f;   // implausibly far (camera elsewhere): from the camera
+    }
     static ULONGLONG lastLog = 0;
     if (GetTickCount64() - lastLog > 10000) {
         lastLog = GetTickCount64();
@@ -2353,6 +2629,11 @@ void drawFish(GCL* cl, ID3D12Resource* depth, D3D12_CPU_DESCRIPTOR_HANDLE rtv, c
     cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     // 2. seabed beings into the game's own depth buffer (hardware depth test against the scene; TAA then
     //    reprojects them like scene geometry, and fish and jellies are hidden behind them)
+    if (beingCount > 0 && Benthos::config().shadows > 0.0f) {   // their shadows on the seabed first
+        cl->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+        cl->SetPipelineState(g_gpu.shadowPso);
+        cl->DrawInstanced(6, static_cast<UINT>(beingCount), 0, 0);
+    }
     if (beingCount > 0) {
         D3D12_DEPTH_STENCIL_VIEW_DESC dv{};
         dv.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
@@ -2532,7 +2813,7 @@ void drawWater(void* ctx, void* res)
         g_cfg.maxDistance, seconds, g_cfg.shafts, g_cfg.shaftScale,
         std::fmod(cam.pos[0], 1000.0f), std::fmod(cam.pos[1], 1000.0f), static_cast<float>(sd.Width),
         static_cast<float>(sd.Height),
-        g_cfg.surfaceBlend, cam.ok ? 1.0f : 0.0f, steep, speed,
+        g_cfg.surfaceBlend, cam.ok ? 1.0f + (std::max)(0.0f, g_cfg.shaftShadows) : 0.0f, steep, speed,
         1.0f / (g_cfg.waveSize * size), v.windDir[0], v.windDir[1], refract ? g_cfg.refraction : 0.0f,
     };
     const D3D12_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(sd.Width), static_cast<float>(sd.Height), 0.0f, 1.0f };

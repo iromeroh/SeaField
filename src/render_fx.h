@@ -28,12 +28,14 @@ struct Config
     float surfaceBlend{ 0.85f };      // 0..1: how much of the engine's own underside of the surface we replace
     float shafts{ 0.8f };             // 0..1: light shaft contrast
     float shaftScale{ 0.15f };        // pattern frequency (1/m): higher = thinner, more numerous shafts
+    float shaftShadows{ 1.0f };       // structures above the water block the shafts (screen-space; 0 = off)
     float glint{ 20.0f };             // sun glint brightness through the window
     float waveSize{ 1.0f };           // surface wave size multiplier (bigger = longer waves)
     float waveSpeed{ 1.0f };          // surface wave speed multiplier
     float waveChop{ 0.35f };          // how steeply the waves tilt the surface in calm weather
     float windEffect{ 1.0f };         // 0..1: how much the weather's wind grows, speeds and steepens the waves
     float refraction{ 1.0f };         // what is above the surface, seen from below, wavers with the waves (0 = off)
+    float lamp{ 1.0f };               // the helmet light's strength on our creatures (0 = off)
 };
 
 // Main thread, every frame: the water state from UnderwaterFx.
@@ -50,6 +52,9 @@ struct WaterView
     float windDir[2]{ 1.0f, 0.0f };   // world xy direction the wind blows towards
     float fauna{ -1.0f };        // the planet's fauna level 0..1 (planet_life.h), < 0 unknown
     std::uint32_t planet{ 0 };   // the planet's form ID: seeds its endemic species (life_common.h)
+    float player[3]{};           // the player character's position (feet), world
+    bool playerOk{ false };
+    bool helmetLight{ false };   // the player's helmet light is on (lights our creatures, render_fx.cpp)
 };
 
 bool install(Logger& logger, const Config& config);

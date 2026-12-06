@@ -327,3 +327,55 @@ the displaced scene at (1 - surface_blend) as before (dest factor 0 there). Root
 a static linear-clamp sampler; water descriptor tables moved to kRing * (1 + kFishTable) + 2 * slot. INI [Shader]
 refraction (0 off, 1 normal, 2 strong). Limits: only what is on screen can be shown (no true Snell's-window
 squeeze of the whole sky); samples clamp at the screen edges.
+
+2026-12-04: no starfish seen; jellies too common in shallow water (user: waves wash them ashore IRL). The stillness
+test hid every new being in the top 8 m until 3 measurements confirmed it, and they timed out instead (log: colony
+at 5.4 m never drawn, gone 8 s later, 0 dropped as waves); starfish/cucumbers spawn 10+ m out, mostly in that band.
+Removed (Volii is skipped; the below-the-camera filter stays). New: Benthos::floorDepth, the median seabed depth of
+the last 8 s of seabed samples within 40 m (8 samples every 0.5 s while the population is complete or the seabed
+is off); jellies scale 0.25 (seabed <= 4 m) .. 1 (>= 20 m or not seen), added one at a time out of sight and
+removed only beyond 0.7x the water's visibility. [seabed] log shows "seabed ~N m". Untested in game.
+Same day, Altair II (fauna 0.50, murky: 36 m): "no fish nor starfish". Log: 20-37 fish in 2 shoals, 1 starfish of
+60 beings. Changes (untested): shoals spawn within 0.55x the visibility (10 m .. spawn_distance; Fauna::
+setVisibility); crawlers may appear close, rising out of the sand (ext 0 -> 1, the shader sinks the unextended
+part; the 10 m rule is gone); kind weights polyp 30, sea pen 15, starfish 30, sea cucumber 25 (user: raise starfish
+very slightly).
+Reverted the same day (user: seabed life floating over the bottom and rocks, and too frequent): the 10 m rule for
+crawlers, their ext 1 at spawn, no sinking in the shader, kind weights back to 35/15/25/25. The fish spawn distance
+by visibility stays.
+Then "still no starfish": the log has 2..11 starfish of 120 on Strix I: few (colonies of 1..4 vs up to 13 polyps),
+10+ m away and 5..25 cm across. Now (untested): crawlers from 7 m, starfish 8..30 cm, and no being is drawn before
+its first ground fit (the earlier floating came from close crawlers shown before the fit).
+User said no to that: reverted the same minute (crawlers 10 m, starfish 5..25 cm, beings drawn before their fit).
+User: let starfish appear in shallower water, where their colours show. Kind weights now depend on the colony's
+depth: starfish 40 at <= 4 m .. 15 at >= 20 m (25 at 12 m), polyps take the difference (20 .. 45); sea pens 15
+and sea cucumbers 25 unchanged; distance rule (crawlers 10+ m) and sizes unchanged. Untested.
+Starfish in the shallows confirmed seen (user: easy to miss, they can sink into the ground; that's OK).
+Next (untested): sea cucumber skin had square patches (grid cells switched on/off): now a species pattern picked
+from its colours (irregular round spots / wavy lengthwise stripes / rings), round bump-mapped warts paler at the
+tip, a paler underside. Polyps sat on plant tips (a seaweed tip seen face-on passes as a flat patch): seabed
+samples and ground fits now also require the depth 8 px around the point to stay near its plane (groundLike).
+Deep dive (camera 39 -> 115 m), polyps floating again: every colony was placed 5 m from the camera and ~5 m below
+it, following the diver down: the samples hit the diver's own body (third-person camera above and behind; the
+back looks like a flat patch). Fix (untested): WaterView carries the player position; seabed samples, the seabed
+depth estimate and ground fits ignore points within 2.5 m sideways and -1..+3 m of the player's feet.
+
+### Light: seabed shadows, diver's lamp, shaft occlusion (user order, 2026-12-04)
+1. Seabed shadows (CONFIRMED 2026-12-04: "look good", also make the critters easier to spot): a pass before the beings draws one ground-aligned quad per being over its
+   shadow; each pixel takes the seabed point from the scene depth and tests the ray towards the refracted sun
+   against the being's capsule (polyp/sea pen upright, starfish flat disc, cucumber lying); soft with distance,
+   weighted by direct sunlight at that depth, faded by the water in front; contact darkening at the base;
+   multiplicative blend. [Seabed] shadows (0 off). fishParams.w carries the strength.
+2. Diver's lamp (CONFIRMED 2026-12-05: "it reveals that you aren't alone at all"): the game's helmet light state is the player's animation graph bool
+   bHelmetLightIsOn (actor +0x60 graph holder, vfunc +0xA0 GetGraphVariableBool(name, &out); the name is the
+   game's BSFixedString at ID 889180; the game's setter is ID 101156). While it is on, fish, jellies and seabed
+   beings get a white spot light from the diver's head (player feet + 1.6 m) along the view: cone ~20..39 deg plus
+   spill, 1/(1 + 0.035 d^2), exp(-c d) on the way out. [Shader] lamp (0 off). Constants: lamp strength in
+   camOffset.w, position float3 after lifeParams (63 constants + 1 table = the 64-DWORD root signature limit).
+3. Shafts cut by structures above the water (CONFIRMED 2026-12-05: "it works"): screen-space. Every 4th of the 16 shaft
+   march steps, from the point where that step's sun ray enters the water, step 1.5/4/10/24 m (jittered) along the
+   sun in air (refracted direction backed out: xy * 1.333) and project into the depth buffer; blocked when the scene
+   there is in front of the test point by 0.1 .. 2 + 0.6 * len m and that scene point lies above the surface (so the
+   seabed in front never counts). Blocked steps lose their beams and go a little darker than open water. Same test
+   in the creatures' shaftsTo. Off screen nothing is known (light passes). [Shader] shaft_shadows (0 off), packed as
+   misc2.y = 1 + strength (0 still = no camera): the water constants are full.

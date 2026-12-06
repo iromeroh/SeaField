@@ -17,6 +17,7 @@ constexpr float kPi = 3.14159265f;
 using Life::Rng;
 using Life::hsv;
 Rng g_rng;
+float g_spawnDistance = 26.0f;   // spawn_distance, closer in murky water (setVisibility)
 std::uint32_t g_world = 0xFFFFFFFFu;   // planet the shoals were made for
 
 struct Species
@@ -153,7 +154,7 @@ void spawn(Shoal& shoal, const float cam[3], float surfaceZ, const float fwd[3],
             az = r.range(0.0f, 2.0f * kPi);
         }
     }
-    const float dist = hidden ? g_cfg.spawnDistance * r.range(0.9f, 1.1f) : r.range(6.0f, g_cfg.spawnDistance);
+    const float dist = hidden ? g_spawnDistance * r.range(0.9f, 1.1f) : r.range(6.0f, g_spawnDistance);
     const float top = surfaceZ - 1.0f - shoal.sp.length;
     shoal.anchor[0] = cam[0] + std::cos(az) * dist;
     shoal.anchor[1] = cam[1] + std::sin(az) * dist;
@@ -206,7 +207,7 @@ void step(Shoal& shoal, const float cam[3], float surfaceZ, const float fwd[3], 
     const Species& sp = shoal.sp;
     float toCam[3] = { shoal.anchor[0] - cam[0], shoal.anchor[1] - cam[1], shoal.anchor[2] - cam[2] };
     const float dist = std::sqrt(toCam[0] * toCam[0] + toCam[1] * toCam[1] + toCam[2] * toCam[2]);
-    if (dist > g_cfg.spawnDistance * 2.0f || shoal.respawn) {
+    if (dist > g_spawnDistance * 2.0f || shoal.respawn) {
         spawn(shoal, cam, surfaceZ, fwd, true);
         return;
     }
@@ -246,7 +247,7 @@ void step(Shoal& shoal, const float cam[3], float surfaceZ, const float fwd[3], 
             shoal.heading += (g_rng.next() < 0.5f ? -1.0f : 1.0f) * g_rng.range(1.2f, 2.4f);   // a sudden dart
             shoal.burst = g_rng.range(0.6f, 1.2f);
         }
-        if (dist > g_cfg.spawnDistance * 1.25f) {   // drift back towards the diver's surroundings
+        if (dist > g_spawnDistance * 1.25f) {   // drift back towards the diver's surroundings
             const float back = std::atan2(-toCam[1], -toCam[0]);
             float d = std::remainder(back - shoal.heading, 2.0f * kPi);
             shoal.heading += std::clamp(d, -0.5f * dt, 0.5f * dt);
@@ -385,7 +386,13 @@ void Fauna::configure(const Config& config)
     g_cfg.shoals = std::clamp(g_cfg.shoals, 0, 16);
     g_cfg.fleeDistance = (std::max)(0.5f, g_cfg.fleeDistance);
     g_cfg.spawnDistance = (std::max)(8.0f, g_cfg.spawnDistance);
+    g_spawnDistance = g_cfg.spawnDistance;
     g_rng.s ^= static_cast<std::uint32_t>(GetTickCount64() * 2654435761u) | 1u;
+}
+
+void Fauna::setVisibility(float hideDistance)
+{
+    g_spawnDistance = std::clamp(0.55f * hideDistance, (std::min)(10.0f, g_cfg.spawnDistance), g_cfg.spawnDistance);
 }
 
 const Fauna::Config& Fauna::config()
