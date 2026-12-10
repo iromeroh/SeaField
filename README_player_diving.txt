@@ -45,9 +45,9 @@ Underwater Optics & Lighting
   - Underside of the water surface with Snell's window, animated waves driven
     by each planet's live weather wind, sun glint, and wave refraction of
     structures above the surface.
-  - Underwater sunlight shafts modulated by surface waves, day/night cycles,
-    planet local time, and screen-space shadow occlusion from piers, hulls,
-    cliffs, and islands.
+  - Underwater sunlight shafts and animated seabed/creature caustics modulated
+    by surface waves, day/night cycles, planet local time, depth blur, and
+    screen-space shadow occlusion from piers, hulls, cliffs, and islands.
   - Diver's lamp support (helmet light / flashlight): reveals the vivid true
     colors of deep-water creatures and casts a volumetric underwater beam
     scatter plume with drifting particles.
@@ -117,6 +117,7 @@ CONTROLS
 Live Underwater Tuning Keys (optional, active only while submerged):
   Numpad - / +       Halve / double underwater in-scatter brightness
   Numpad / / *       Halve / double underwater surface sky brightness
+  Numpad .           Cycle seabed caustics (on -> no shadows -> off)
   (Values are logged so you can copy preferred numbers into PlayerDiving.ini.)
 
 
@@ -151,8 +152,10 @@ Every option is documented in Data\SFSE\Plugins\PlayerDiving.ini.example:
   [Underwater]  Depth tint, adaptation, oxygen bar, custom water profiles,
                 live tuning hotkeys
   [Shader]      Visibility distance scale, surface brightness & refraction,
-                wave scale/speed/wind response, light shafts & shaft shadows,
-                diver lamp intensity (lamp) and volumetric beam (lamp_beam)
+                wave scale/speed/wind response, seabed & creature caustics
+                (caustics, caustics_scale, caustics_blur, caustics_shadows),
+                light shafts & shaft shadows, diver lamp intensity (lamp) and
+                volumetric beam (lamp_beam)
   [Fauna]       Swimmer shoal count, density, size, speed, shimmer, planet
                 fauna filtering
   [Jellies]     Jelly count, size, speed, bioluminescence, minimum water depth
