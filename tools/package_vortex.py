@@ -1,20 +1,21 @@
-"""Build a Vortex / manual-install ZIP of PlayerDiving from the build that is deployed (tested) in the game.
+"""Build Vortex / manual-install (Creations PC layout) ZIP packages of PlayerDiving from the deployed build.
 
 Layout (Data/ at the ZIP root, as Vortex expects):
   Data/PlayerDiving.esm
+  Data/PlayerDiving - Main.ba2
   Data/SFSE/Plugins/PlayerDiving.dll
   Data/SFSE/Plugins/PlayerDiving.ini           the game's INI as tested (--example-ini: the repo example instead)
   Data/SFSE/Plugins/PlayerDiving.ini.example
-  README_PlayerDiving.txt
+  README_player_diving.txt
+  LICENSE.txt
 
 --layout creations writes the same files with the game's Data folder as the ZIP root (no Data/ prefix), named
-..._Creations_PC.zip, as ScreenSFSE's release ZIP (an SFSE mod cannot be a real Creation; this is the manual layout).
---layout both writes both ZIPs.
+..._Creations_PC.zip. --layout both writes both ZIPs.
 
-Every file must equal the game's copy (the tested build); --allow-untested skips that check.
+Every file in mod.BUILT must equal the game's copy (the tested build); --allow-untested skips that check.
 Writes <out>/PlayerDiving_<version>_<date>[_Vortex|_Creations_PC].zip plus .zip.sha256 and .validation.json.
 
-Usage: python tools/package_vortex.py --version 0.1 [--layout vortex|creations|both] [--out DIR] [--example-ini]
+Usage: python tools/package_vortex.py --version 1.0 [--layout vortex|creations|both] [--out DIR] [--example-ini]
        [--allow-untested]
 """
 import argparse
@@ -28,23 +29,9 @@ from pathlib import Path
 import mod  # tools/mod.py: BUILT (source, game destination), DATA, INI, EXAMPLE, ROOT
 
 DEFAULT_OUT = mod.ROOT.parent / 'Distribution'
+README_PATH = mod.ROOT / 'README_player_diving.txt'
+LICENSE_PATH = mod.ROOT / 'LICENSE.txt'
 SHA = lambda b: hashlib.sha256(b).hexdigest()
-
-README = """PlayerDiving {version} ({date}, commit {commit})
-
-Dive underwater on ocean planets (Starfield 1.16.244, SFSE plugin).
-Requires: SFSE, Address Library for SFSE Plugins.
-
-- C dives, Space rises; swimming forward while looking down/up also dives/rises.
-- No air underwater unless your helmet is on (vanilla drowning otherwise).
-- Underwater light drawn into the scene: distance fade per water type, the surface seen from below (sky window,
-  waves that follow the weather's wind, sun glint), light shafts, day and night; third-person camera underwater.
-- Enable PlayerDiving.esm in the load order (Vortex does this for you).
-- Settings: Data\\SFSE\\Plugins\\PlayerDiving.ini (all keys documented in PlayerDiving.ini.example).
-- Log: Documents\\My Games\\Starfield\\SFSE\\Logs\\PlayerDiving.log
-
-Work-in-progress snapshot.
-"""
 
 
 def collect(check_deployed, example_ini):
@@ -73,8 +60,12 @@ def main():
     commit = subprocess.run(['git', '-C', str(mod.ROOT), 'rev-parse', '--short', 'HEAD'],
                             capture_output=True, text=True).stdout.strip() or 'unknown'
     now = datetime.datetime.now()
-    files['README_PlayerDiving.txt'] = README.format(
-        version=a.version, date=now.strftime('%Y-%m-%d'), commit=commit).replace('\n', '\r\n').encode()
+    assert README_PATH.exists(), f'Missing {README_PATH}'
+    assert LICENSE_PATH.exists(), f'Missing {LICENSE_PATH}'
+    readme_text = README_PATH.read_text(encoding='utf-8').replace('\r\n', '\n').replace('\n', '\r\n')
+    license_text = LICENSE_PATH.read_text(encoding='utf-8').replace('\r\n', '\n').replace('\n', '\r\n')
+    files['README_player_diving.txt'] = readme_text.encode('utf-8')
+    files['LICENSE.txt'] = license_text.encode('utf-8')
 
     stamp = now.strftime("%Y-%m-%d_%H%M%S")
     a.out.mkdir(parents=True, exist_ok=True)

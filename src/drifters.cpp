@@ -42,18 +42,27 @@ struct Jelly
     float tilt[3]{};       // slowly wandering lean
     float pulse = 0.0f;    // 0..1 cycle
     float age = 0.0f;
+    float fade = 0.0f;     // 0..1 visibility (fades in on spawn, out when water turns too shallow)
     float seed = 0.0f;
     float blocked = 0.0f;
     float heading = 0.0f;  // gliders (comb jellies, siphonophores): travel direction, radians
     bool respawn = false;
+    bool retiring = false;
     std::uint32_t serial = 0;
 };
 
 std::vector<Jelly> g_jellies;
 ULONGLONG g_lastTick = 0;
+ULONGLONG g_diveStart = 0;
 float g_camera[3]{};
 float g_clock = 0.0f;
 std::uint32_t g_serial = 0;
+
+bool isPelagic(int plan)
+{
+    return plan == Drifters::kPhantom || plan == Drifters::kBag || plan == Drifters::kCrown ||
+           plan == Drifters::kSiphonophore;
+}
 
 struct ProbeFrame
 {
@@ -85,11 +94,23 @@ Species makeSpecies(int index)
             break;
         }
     }
-    float hue = r.next();
-    float sat = r.range(0.15f, 0.5f), val = r.range(0.6f, 0.95f);
-    s.opacity = r.range(0.3f, 0.95f);   // per species: glassy to milky (never fully opaque: capped in the shader)
-    s.glowStrength = r.range(0.2f, 1.0f);
-    float glowHue = r.next() < 0.6f ? hue + r.range(-0.1f, 0.1f) : r.next();
+    // Coherent marine / exobiological bell + glow palette families (ghostly opal, moon-violet, amber-gold,
+    // deep-sea crimson, sea-glass jade, indigo-rose) instead of arbitrary clashing HSV pairs.
+    struct Palette { float h, sLo, sHi, vLo, vHi, gh; };
+    static const Palette kPalettes[] = {
+        { 0.56f, 0.12f, 0.34f, 0.72f, 0.96f, 0.53f },   // ghostly ice-blue / cyan glow
+        { 0.78f, 0.20f, 0.48f, 0.65f, 0.92f, 0.57f },   // moon-violet / electric blue glow
+        { 0.93f, 0.25f, 0.55f, 0.68f, 0.94f, 0.84f },   // rose-orchid / magenta-violet glow
+        { 0.08f, 0.30f, 0.62f, 0.66f, 0.92f, 0.12f },   // warm ochre-amber / golden glow
+        { 0.45f, 0.18f, 0.45f, 0.68f, 0.94f, 0.48f },   // sea-glass jade / mint-teal glow
+        { 0.63f, 0.22f, 0.50f, 0.58f, 0.88f, 0.52f },   // pelagic cobalt / aquamarine glow
+    };
+    const Palette& pal = kPalettes[static_cast<int>(r.next() * 6.0f) % 6];
+    float hue = pal.h + r.range(-0.04f, 0.04f);
+    float sat = r.range(pal.sLo, pal.sHi), val = r.range(pal.vLo, pal.vHi);
+    s.opacity = r.range(0.32f, 0.88f);   // per species: glassy to milky (never fully opaque: capped in the shader)
+    s.glowStrength = r.range(0.25f, 1.0f);
+    float glowHue = pal.gh + r.range(-0.04f, 0.04f);
     switch (s.plan) {
     case Drifters::kPhantom:
         s.detail = r.next() < 0.15f ? 1.0f : 0.0f;   // a rare giant
@@ -195,37 +216,70 @@ Species makeSpecies(int index)
     return s;
 }
 
-// A new jelly: at the spawn distance (a fresh dive: anywhere from 3 m), sometimes next to another one of its kind.
-void spawn(Jelly& j, const float cam[3], float surfaceZ, float hideDistance, bool fresh)
+// A new jelly: at the spawn distance (a fresh dive: anywhere from 4 m), sometimes next to another one of its kind.
+// In moderate depth (minDepth .. minDepth+10 m) only coastal/compact jellies spawn; pelagic giants require deeper water.
+void spawn(Jelly& j, const float cam[3], float surfaceZ, float waterDepth, float hideDistance, bool fresh)
 {
     Life::Rng& r = g_rng;
+    const bool deepWater = waterDepth < 0.0f || waterDepth >= g_cfg.minDepth + 10.0f;
     const Jelly* mate = nullptr;
     if (r.next() < 0.3f) {
         for (const Jelly& o : g_jellies) {
-            if (&o != &j && o.age > 1.0f) {
+            if (&o != &j && o.age > 1.0f && !o.retiring && (deepWater || !isPelagic(o.sp.plan))) {
                 mate = &o;
                 break;
             }
         }
     }
-    const int species = mate ? mate->species : Life::pickSpecies(r, Life::catalogueSize(Life::kJellyGroup, 3, 7));
-    j = Jelly{ mate ? mate->sp : makeSpecies(species) };
+    const int cat = Life::catalogueSize(Life::kJellyGroup, 3, 7);
+    int species = mate ? mate->species : Life::pickSpecies(r, cat);
+    Species chosen = mate ? mate->sp : makeSpecies(species);
+    if (!deepWater && isPelagic(chosen.plan)) {
+        // Look for a coastal species in this planet's catalogue; if all rolled pelagic, fall back to a compact bell.
+        bool found = false;
+        for (int tries = 0; tries < cat * 2; ++tries) {
+            const int alt = Life::pickSpecies(r, cat);
+            const Species spAlt = makeSpecies(alt);
+            if (!isPelagic(spAlt.plan)) {
+                species = alt;
+                chosen = spAlt;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            chosen.plan = Drifters::kBell;
+            chosen.radius = (std::min)(chosen.radius, 0.22f * g_cfg.size);
+            chosen.height = std::clamp(chosen.height, 0.4f, 0.9f);
+            chosen.tentacles = std::clamp(chosen.tentacles, 6.0f, 16.0f);
+            chosen.tentacleLength = std::clamp(chosen.tentacleLength, 2.0f, 5.0f);
+        }
+    }
+    // Keep jellies proportional to the available water column so large bells/tentacles don't jam into shallow floors.
+    if (waterDepth > 0.0f) {
+        const float maxR = (std::max)(0.08f, (waterDepth - 4.0f) * 0.035f) * g_cfg.size;
+        if (chosen.radius > maxR) chosen.radius = maxR;
+    }
+    j = Jelly{ chosen };
     j.species = species;
     if (mate) {   // a bloom: the same species close by, a little different in size
-        j.sp.radius *= r.range(0.7f, 1.3f);
-        const float a = r.range(0.0f, 2.0f * kPi), d = r.range(1.0f, 4.0f);
+        j.sp.radius *= r.range(0.75f, 1.25f);
+        const float a = r.range(0.0f, 2.0f * kPi), d = r.range(1.2f, 4.0f);
         j.p[0] = mate->p[0] + std::cos(a) * d;
         j.p[1] = mate->p[1] + std::sin(a) * d;
         j.p[2] = mate->p[2] + r.range(-1.5f, 1.5f);
     } else {
         const float a = r.range(0.0f, 2.0f * kPi);
-        const float d = fresh ? r.range(3.0f, g_cfg.spawnDistance)
+        const float d = fresh ? r.range(4.0f, g_cfg.spawnDistance)
                               : std::clamp(hideDistance, g_cfg.spawnDistance, 45.0f) * r.range(0.85f, 1.05f);
         j.p[0] = cam[0] + std::cos(a) * d;
         j.p[1] = cam[1] + std::sin(a) * d;
-        j.p[2] = cam[2] + r.range(-6.0f, 4.0f);
+        j.p[2] = cam[2] + r.range(-5.0f, 3.0f);
     }
-    j.p[2] = std::clamp(j.p[2], cam[2] - 10.0f, surfaceZ - 1.0f - j.sp.radius);
+    const float floorZ = waterDepth > 0.0f ? surfaceZ - waterDepth + (std::min)(waterDepth * 0.35f, 2.5f + j.sp.radius * 3.0f)
+                                           : cam[2] - 10.0f;
+    const float ceilZ = surfaceZ - 1.5f - j.sp.radius * (1.2f + j.sp.height);
+    j.p[2] = std::clamp(j.p[2], (std::min)(floorZ, ceilZ - 0.5f), ceilZ);
     j.pulse = r.next();
     j.seed = r.next();
     j.tilt[0] = r.range(-0.3f, 0.3f);
@@ -238,25 +292,31 @@ void spawn(Jelly& j, const float cam[3], float surfaceZ, float hideDistance, boo
     j.serial = ++g_serial;
 }
 
-void step(Jelly& j, const float cam[3], float surfaceZ, float hideDistance, float dt)
+void step(Jelly& j, const float cam[3], float surfaceZ, float waterDepth, float hideDistance, float dt)
 {
     const float tooFar = (std::max)(2.0f * g_cfg.spawnDistance, (std::min)(hideDistance, 45.0f) * 1.3f);
     const float rel[3] = { j.p[0] - cam[0], j.p[1] - cam[1], j.p[2] - cam[2] };
     const float dist = Life::len3(rel);
-    if (dist > tooFar || j.respawn) {
-        spawn(j, cam, surfaceZ, hideDistance, false);
+    if (!j.retiring && (dist > tooFar || j.respawn)) {
+        spawn(j, cam, surfaceZ, waterDepth, hideDistance, false);
         return;
     }
     const Species& sp = j.sp;
     j.age += dt;
-    j.pulse += sp.rate * dt;
+    j.fade = j.retiring ? (std::max)(0.0f, j.fade - dt * 0.45f) : (std::min)(1.0f, j.fade + dt / 3.0f);
+    // Calm diver evasion: within awareness range, jellies gently accelerate their pulse and steer slowly away
+    const float evadeDist = sp.radius * 3.0f + 5.5f;
+    const float fearRaw = (dist < evadeDist && dist > 1e-3f) ? std::clamp(1.0f - dist / evadeDist, 0.0f, 1.0f) : 0.0f;
+    const float fear = fearRaw * fearRaw * (3.0f - 2.0f * fearRaw);
+    j.pulse += sp.rate * (1.0f + 0.45f * fear) * dt;
     const bool newPulse = j.pulse >= 1.0f;
     j.pulse -= std::floor(j.pulse);
     const float contraction = contractionAt(j.pulse, sp.duty);
     const bool glider = sp.plan == Drifters::kComb || sp.plan == Drifters::kSiphonophore;
 
-    // the lean wanders; too high: tip over and sink, too deep: point up and pulse upwards. Gliders travel along a
-    // slowly wandering heading, nearly level; box jellies turn sharply after each glide
+    // The lean wanders; too high: relax thrust and settle back down without flipping upside down (so long tentacles
+    // never poke out of the water); too deep: point up and pulse upwards. Gliders travel along a slowly wandering
+    // heading, nearly level; box jellies turn sharply after each glide.
     for (int c = 0; c < 2; ++c) j.tilt[c] = std::clamp(j.tilt[c] + g_rng.range(-1.0f, 1.0f) * 0.15f * dt, -0.45f, 0.45f);
     if (sp.plan == Drifters::kBox && newPulse && g_rng.next() < 0.5f) {
         for (int c = 0; c < 2; ++c) j.tilt[c] = std::clamp(j.tilt[c] + g_rng.range(-1.0f, 1.0f) * sp.detail, -0.7f, 0.7f);
@@ -268,37 +328,70 @@ void step(Jelly& j, const float cam[3], float surfaceZ, float hideDistance, floa
         want[1] = std::sin(j.heading);
         want[2] = sp.plan == Drifters::kSiphonophore ? 0.35f + j.tilt[0] : 0.15f + 0.5f * j.tilt[1];
     }
-    const float top = surfaceZ - 1.0f - sp.radius * (1.0f + sp.height);
-    if (j.p[2] > top) want[2] = -0.3f;
-    else if (j.p[2] < cam[2] - 12.0f || j.blocked > 0.0f) {
+    const float top = surfaceZ - 1.3f - sp.radius * (1.4f + sp.height);
+    const bool nearTop = j.p[2] > top;
+    if (nearTop) {
+        // Stay upright/level instead of inverting; relax pulsing and sink softly back below the surface ceiling
+        want[2] = glider ? -0.15f : 0.55f;
+    } else if (j.p[2] < cam[2] - 12.0f || j.blocked > 0.0f) {
         if (glider) want[2] = 0.8f;
         else {
             want[0] *= 0.2f;
             want[1] *= 0.2f;
         }
     }
+    if (fear > 0.01f) {
+        const float horiz = std::sqrt(rel[0] * rel[0] + rel[1] * rel[1]);
+        const float ax = horiz > 1e-3f ? rel[0] / horiz : std::cos(j.heading);
+        const float ay = horiz > 1e-3f ? rel[1] / horiz : std::sin(j.heading);
+        if (glider) {
+            want[0] = want[0] * (1.0f - 0.65f * fear) + ax * (0.95f * fear);
+            want[1] = want[1] * (1.0f - 0.65f * fear) + ay * (0.95f * fear);
+            want[2] += std::clamp(rel[2] / dist, -0.35f, nearTop ? 0.0f : 0.25f) * 0.4f * fear;
+        } else {
+            // Lean slowly away from the diver while keeping the bell mostly upright
+            want[0] += ax * (0.75f * fear);
+            want[1] += ay * (0.75f * fear);
+            want[2] = (std::max)(want[2], 0.55f);
+        }
+    }
     const float wl = Life::len3(want);
-    const float k = (std::min)(1.0f, (glider ? 0.6f : sp.plan == Drifters::kBox ? 1.2f : 0.4f) * dt);
+    const float k = (std::min)(1.0f, (glider ? 0.6f : sp.plan == Drifters::kBox ? 1.2f : 0.45f) * dt);
     for (int c = 0; c < 3; ++c) j.axis[c] += (want[c] / wl - j.axis[c]) * k;
     const float al = Life::len3(j.axis);
     for (int c = 0; c < 3; ++c) j.axis[c] /= al;
 
     // jet pulses along the axis, water drag, a slight sink, a weak slowly turning current
-    const float thrust = sp.plan == Drifters::kComb ? sp.radius * 2.5f
-                         : sp.radius * 6.0f * sp.rate * contraction * (sp.plan == Drifters::kSiphonophore ? 2.5f : 1.0f);
+    float thrust = sp.plan == Drifters::kComb ? sp.radius * 2.5f
+                   : sp.radius * 6.0f * sp.rate * contraction * (sp.plan == Drifters::kSiphonophore ? 2.5f : 1.0f);
+    if (nearTop && !glider) thrust *= 0.30f;
     const float current[2] = { std::cos(g_clock * 0.01f) * 0.05f, std::sin(g_clock * 0.01f) * 0.05f };
     for (int c = 0; c < 3; ++c) j.v[c] += (j.axis[c] * thrust - j.v[c] * sp.drag) * dt;
     j.v[0] += (current[0] - j.v[0]) * 0.3f * dt;
     j.v[1] += (current[1] - j.v[1]) * 0.3f * dt;
-    j.v[2] -= 0.03f * dt;
+    j.v[2] -= (nearTop ? 0.24f : 0.03f) * dt;
     if (j.blocked > 0.0f) j.v[2] += 0.4f * dt;   // inside land: float up out of it
-    // unafraid, but they don't let the diver pass through them
+    // Slow, graceful evasion drift away from the diver (slower for giants so they stay majestic)
+    if (fear > 0.01f) {
+        const float horiz = std::sqrt(rel[0] * rel[0] + rel[1] * rel[1]);
+        const float ax = horiz > 1e-3f ? rel[0] / horiz : std::cos(j.heading);
+        const float ay = horiz > 1e-3f ? rel[1] / horiz : std::sin(j.heading);
+        const float evadeSpeed = (0.30f + 0.24f * contraction) / (0.65f + sp.radius);
+        j.v[0] += ax * evadeSpeed * fear * dt;
+        j.v[1] += ay * evadeSpeed * fear * dt;
+        if (nearTop || j.p[2] > top - 1.2f) {
+            j.v[2] -= 0.14f * fear * dt;
+        } else {
+            j.v[2] += std::clamp(rel[2] / dist, -0.55f, 0.30f) * evadeSpeed * 0.45f * fear * dt;
+        }
+    }
+    // Personal space: don't let the diver clip straight through a bell
     const float clear = sp.radius * 2.0f + 0.6f;
     if (dist < clear && dist > 1e-3f) {
         for (int c = 0; c < 3; ++c) j.v[c] += rel[c] / dist * 0.8f * dt;
     }
     for (int c = 0; c < 3; ++c) j.p[c] += j.v[c] * dt;
-    j.p[2] = (std::min)(j.p[2], surfaceZ - 0.3f - sp.radius * sp.height);
+    j.p[2] = (std::min)(j.p[2], surfaceZ - 0.55f - sp.radius * (0.4f + sp.height));
 }
 }
 
@@ -307,6 +400,7 @@ void Drifters::configure(const Config& config)
     g_cfg = config;
     g_cfg.count = std::clamp(g_cfg.count, 0, kMax);
     g_cfg.spawnDistance = (std::max)(8.0f, g_cfg.spawnDistance);
+    g_cfg.minDepth = std::clamp(g_cfg.minDepth, 0.0f, 60.0f);
     g_rng.s ^= static_cast<std::uint32_t>(GetTickCount64() * 2246822519u) | 1u;
 }
 
@@ -315,46 +409,90 @@ const Drifters::Config& Drifters::config()
     return g_cfg;
 }
 
-int Drifters::update(const float camPos[3], float surfaceZ, float hideDistance, float dt, float life, Instance* out,
-                     int max)
+int Drifters::update(const float camPos[3], float surfaceZ, float seabedDepth, float hideDistance, float dt, float life,
+                     Instance* out, int max)
 {
-    const int target = life > 0.0f ? (std::max)(1, static_cast<int>(std::lround(g_cfg.count * life))) : 0;
-    if (!g_cfg.enabled || target <= 0) {
+    if (!g_cfg.enabled || life <= 0.0f || g_cfg.count <= 0) {
         g_jellies.clear();
         return 0;
     }
     const ULONGLONG now = GetTickCount64();
     static std::uint32_t world = 0xFFFFFFFFu;
-    const bool fresh = now - g_lastTick > 3000 || g_jellies.empty() || world != Life::worldSeed();
+    const bool newDive = now - g_lastTick > 3000 || world != Life::worldSeed();
     g_lastTick = now;
-    world = Life::worldSeed();
-    if (fresh) {
-        g_jellies.assign(target, Jelly{});
-        for (Jelly& j : g_jellies) spawn(j, camPos, surfaceZ, hideDistance, true);
-        dt = 0.0f;
-    } else if (g_jellies.size() < static_cast<size_t>(target)) {
-        // more wanted (deeper water): one at a time, out of sight
-        static ULONGLONG lastAdd = 0;
-        if (now - lastAdd > 1500) {
-            lastAdd = now;
-            g_jellies.emplace_back();
-            spawn(g_jellies.back(), camPos, surfaceZ, hideDistance, false);
+    if (newDive) {
+        g_jellies.clear();
+        g_diveStart = now;
+        world = Life::worldSeed();
+    }
+    const float camDepth = (std::max)(0.0f, surfaceZ - camPos[2]);
+    // Effective water depth: wait briefly (~1.5 s) on a fresh shallow dive for seabed probes to report the floor,
+    // so shallow pools (like Porrima II's) never burst-spawn jellies on frame 1. Over deep open ocean / skipped
+    // seabed planets (Volii), no floor appears within 40 m so after 1.5 s we treat it as open water.
+    const float waterDepth = seabedDepth >= 0.0f ? (std::max)(seabedDepth, camDepth + 1.0f) : -1.0f;
+    const bool depthKnown = waterDepth >= 0.0f || camDepth >= g_cfg.minDepth || (now - g_diveStart > 1500);
+    int target = 0;
+    if (depthKnown) {
+        float open = 1.0f;
+        if (waterDepth >= 0.0f) {
+            if (waterDepth < g_cfg.minDepth) open = 0.0f;
+            else {
+                const float t = std::clamp((waterDepth - g_cfg.minDepth) / 16.0f, 0.0f, 1.0f);
+                open = t * t * (3.0f - 2.0f * t);
+            }
         }
-    } else if (g_jellies.size() > static_cast<size_t>(target)) {
-        // fewer wanted (shallow water): only one the water already hides goes
-        const float hidden = 0.7f * (std::min)(hideDistance, 45.0f);
-        auto it = std::find_if(g_jellies.begin(), g_jellies.end(), [&](const Jelly& j) {
-            const float d[3] = { j.p[0] - camPos[0], j.p[1] - camPos[1], j.p[2] - camPos[2] };
-            return Life::len3(d) > hidden;
-        });
-        if (it != g_jellies.end()) g_jellies.erase(it);
+        target = open > 0.01f ? static_cast<int>(std::lround(g_cfg.count * life * open)) : 0;
+    }
+    if (g_jellies.empty() && target > 0) {
+        const bool burst = (now - g_diveStart) < 2500;
+        const int initial = burst ? target : 1;
+        g_jellies.assign(initial, Jelly{});
+        for (Jelly& j : g_jellies) {
+            spawn(j, camPos, surfaceZ, waterDepth, hideDistance, burst);
+            j.fade = burst ? 0.25f : 0.0f;
+        }
+        dt = 0.0f;
+    } else {
+        int active = 0;
+        for (const Jelly& j : g_jellies) if (!j.retiring) ++active;
+        if (active < target) {
+            static ULONGLONG lastAdd = 0;
+            if (now - lastAdd > 1200 && static_cast<int>(g_jellies.size()) < kMax) {
+                lastAdd = now;
+                g_jellies.emplace_back();
+                spawn(g_jellies.back(), camPos, surfaceZ, waterDepth, hideDistance, false);
+            }
+        } else if (active > target) {
+            // In shallow water (target == 0), retire excess jellies smoothly; otherwise retire farthest hidden ones first.
+            const float hidden = target == 0 ? 0.0f : 0.7f * (std::min)(hideDistance, 45.0f);
+            int pick = -1;
+            float bestDist = hidden;
+            for (int i = 0; i < static_cast<int>(g_jellies.size()); ++i) {
+                if (g_jellies[i].retiring) continue;
+                const float d[3] = { g_jellies[i].p[0] - camPos[0], g_jellies[i].p[1] - camPos[1],
+                                     g_jellies[i].p[2] - camPos[2] };
+                const float dist = Life::len3(d);
+                if (dist >= bestDist) {
+                    bestDist = dist;
+                    pick = i;
+                }
+            }
+            if (pick >= 0) g_jellies[pick].retiring = true;
+        }
     }
     dt = std::clamp(dt, 0.0f, 0.1f);
     g_clock += dt;
     for (int c = 0; c < 3; ++c) g_camera[c] = camPos[c];
+    for (size_t i = 0; i < g_jellies.size();) {
+        if (dt > 0.0f) step(g_jellies[i], camPos, surfaceZ, waterDepth, hideDistance, dt);
+        if (g_jellies[i].retiring && g_jellies[i].fade <= 0.005f) {
+            g_jellies.erase(g_jellies.begin() + static_cast<ptrdiff_t>(i));
+        } else {
+            ++i;
+        }
+    }
     int n = 0;
-    for (Jelly& j : g_jellies) {
-        if (dt > 0.0f) step(j, camPos, surfaceZ, hideDistance, dt);
+    for (const Jelly& j : g_jellies) {
         if (n >= max) break;
         Instance& o = out[n++];
         const Species& sp = j.sp;
@@ -368,7 +506,7 @@ int Drifters::update(const float camPos[3], float surfaceZ, float hideDistance, 
         }
         o.pos[3] = sp.radius;
         o.axis[3] = contraction;
-        o.vel[3] = (std::min)(1.0f, j.age / 3.0f);   // fade in
+        o.vel[3] = j.fade;   // smooth fade-in and shallow-water fade-out
         o.tint[3] = sp.opacity;
         o.glow[3] = sp.glowStrength;
         o.shape[0] = sp.height;

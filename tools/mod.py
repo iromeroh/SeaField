@@ -29,6 +29,7 @@ PLUGINS_TXT = Path.home() / 'AppData' / 'Local' / 'Starfield' / 'Plugins.txt'
 LOG = Path.home() / 'OneDrive' / 'Documentos' / 'My Games' / 'Starfield' / 'SFSE' / 'Logs' / 'PlayerDiving.log'
 BACKUPS = ROOT / 'backups'
 ESM = 'PlayerDiving.esm'
+MAIN_BA2 = 'PlayerDiving - Main.ba2'
 INI = PLUGINS / 'PlayerDiving.ini'
 EXAMPLE = ROOT / 'config' / 'PlayerDiving.ini.example'
 
@@ -36,11 +37,19 @@ EXAMPLE = ROOT / 'config' / 'PlayerDiving.ini.example'
 BUILT = [  # (source, destination)
     (ROOT / 'build-vs' / 'Release' / 'PlayerDiving.dll', PLUGINS / 'PlayerDiving.dll'),
     (ROOT / 'build' / ESM, DATA / ESM),
+    (ROOT / 'build' / MAIN_BA2, DATA / MAIN_BA2),
     (EXAMPLE, PLUGINS / 'PlayerDiving.ini.example'),
 ]
-# Files earlier builds put in the game folder (the caustic light, removed 2026-11-16): install and retire delete them.
-OBSOLETE = [DATA / 'PlayerDiving - Textures.ba2', DATA / 'Meshes' / 'PlayerDiving' / 'CausticsAddOn.nif']
-OWN_DIRS = [DATA / 'Meshes' / 'PlayerDiving']   # removed when empty
+# Files earlier builds put in the game folder (caustic light, loose breather meshes now packed in Main.ba2):
+# install and retire delete them so loose copies never shadow the BA2.
+OBSOLETE = (
+    [DATA / 'PlayerDiving - Textures.ba2', DATA / 'Meshes' / 'PlayerDiving' / 'CausticsAddOn.nif']
+    + [DATA / 'Meshes' / 'PlayerDiving' / f'PD_Breather_{v}.nif' for v in ('M', 'F', 'GO')]
+    + [DATA / 'Geometries' / 'PlayerDiving' / f'Breather_{v}_{p}.mesh'
+       for v in ('M', 'F', 'GO')
+       for p in ('Frame', 'Tanks', 'Seal', 'Visor', 'Glow')]
+)
+OWN_DIRS = [DATA / 'Meshes' / 'PlayerDiving', DATA / 'Geometries' / 'PlayerDiving']   # removed when empty
 GAME_FILES = [dst for _, dst in BUILT] + [INI]
 
 

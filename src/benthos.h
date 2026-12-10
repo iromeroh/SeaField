@@ -24,7 +24,17 @@ struct Config
     std::vector<std::uint32_t> skipPlanets{ 0x0005E3A5 };
 };
 
-enum Kind : int { kPolyp = 0, kSeaPen = 1, kStarfish = 2, kCucumber = 3 };
+enum Kind : int
+{
+    kPolyp = 0,
+    kSeaPen = 1,
+    kStarfish = 2,
+    kCucumber = 3,
+    kHallucigenia = 4,   // Burgess Shale spined lobopodian walking on stilt-legs
+    kWiwaxia = 5,        // Burgess Shale iridescent armored scale-slug with saber spines
+    kOpabinia = 6,       // Burgess Shale five-eyed bottom-skimmer with frontal proboscis
+    kKinds = 7,
+};
 
 // One being for the GPU (96 bytes; the shader's struct Being).
 struct Instance
@@ -67,8 +77,8 @@ void setPlayer(const float pos[3], bool known);
 // seen lately (open water, or too deep to see).
 float floorDepth();
 
-// Beings of each kind (polyp, sea pen, starfish, sea cucumber), for the log.
-void kindCounts(int out[4]);
+// Beings of each kind (polyp, sea pen, starfish, cucumber, hallucigenia, wiwaxia, opabinia), for the log.
+void kindCounts(int out[kKinds]);
 
 // Diagnostics for the log: colonies placed since the last call (depth below the surface, camera depth, distance,
 // seabed slope) and where the beings are now; resets the placement stats.

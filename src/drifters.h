@@ -17,6 +17,7 @@ struct Config
     float glow{ 1.0f };            // bioluminescence multiplier
     float brightness{ 1.0f };      // lighting multiplier
     float spawnDistance{ 22.0f };  // metres: where new jellies appear (they fade in)
+    float minDepth{ 8.0f };        // metres: minimum water depth for jellies (0 in shallow pools; pelagic giants deeper)
 };
 
 // Body plans (each species has one; the shader builds the body from it):
@@ -50,9 +51,10 @@ constexpr int kMax = 32;
 void configure(const Config& config);
 const Config& config();
 
-// camPos world, surfaceZ world water height, hideDistance metres at which the water hides things, life 0..1 (the
-// planet's fauna, already resolved for living_planets_only). Returns the instance count.
-int update(const float camPos[3], float surfaceZ, float hideDistance, float dt, float life, Instance* out, int max);
+// camPos world, surfaceZ world water height, seabedDepth median floor depth (< 0 unknown), hideDistance metres at
+// which the water hides things, life 0..1 (planet fauna). Returns the instance count.
+int update(const float camPos[3], float surfaceZ, float seabedDepth, float hideDistance, float dt, float life,
+           Instance* out, int max);
 
 // One land probe per jelly (camera-relative xyz, w 0), results as Fauna::readProbes.
 int buildProbes(float* out4, int max, std::uint32_t tag);

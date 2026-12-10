@@ -250,9 +250,7 @@ Starfield 1.16.244, 2560x1600, no upscaler (TAA), DLSS Streamline loaded (comman
   CONFIRMED in game 2026-11-16: live read `weather 000C3044 force 0013094E speed 0.25 angle 90` (WTHS +0x280 ->
   FORC +0x40 angle, +0x48 speed).
 
-## Helmet light (2026-12-04)
-The player's helmet light state is an animation graph variable: bHelmetLightIsOn (BSFixedString global, Address
-Library ID 889180, 0x145E8A528 on 1.16.244). Read it through the actor's animation graph holder at actor +0x60,
-virtual +0xA0 = GetGraphVariableBool(holder, const BSFixedString& name, bool* out) -> found. The game's setter
-(ID 101156, 0x14194A010) takes (actor, bool) and compares against the variable first. Strings nearby:
-HelmetLightOn / HelmetLightOff (BSFixedStrings at 0x145EAE150 / 158), fHelmetLightRadiusThreshold:Shadows.
+## Helmet light (2026-12-04, updated 2026-12-08)
+- Authoritative player headlamp/flashlight toggle state: global `bool` at **Address Library ID 897022** (`0x145ED40C7` on 1.16.244). Toggled by `PlayerCharacter::ToggleHelmetLight` (`0x141A65C50`, ID `102919`), applied by `PlayerCharacter::SetHelmetLight` (`0x141A65FE0`, ID `102922`), saved/restored across loads, cleared on unload, and read by AI detection. Works regardless of whether the player wears a spacesuit helmet, wears the Aquatic Rebreather, is bare-headed, or swims in 1st or 3rd person.
+- When `bHelmetLightIsOn` is absent from the active animation graph (e.g. wearing apparel / Aquatic Rebreather / hidden helmet / 1st person), `SetHelmetLight` spawns a fallback `TESObjectLIGH` (`NiAVObject*`) stored at `PlayerCharacter + 0xEB0` and skips the graph variable.
+- Fallback / spacesuit helmet animation graph variable: `bHelmetLightIsOn` (`BSFixedString` global, Address Library ID `889180`, `0x145E8A528`), read via `actor + 0x60` vfunc `+0xA0` (`GetGraphVariableBool`). Strings nearby: `HelmetLightOn` / `HelmetLightOff` (`0x145EAE150` / `158`), `fHelmetLightRadiusThreshold:Shadows`.

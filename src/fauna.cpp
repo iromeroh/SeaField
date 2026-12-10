@@ -22,6 +22,7 @@ std::uint32_t g_world = 0xFFFFFFFFu;   // planet the shoals were made for
 
 struct Species
 {
+    int plan = Fauna::kTeleost;
     float length = 0.2f;   // m
     float height = 0.3f;   // body height / length
     float width = 0.5f;    // body width / height
@@ -93,27 +94,127 @@ ULONGLONG g_lastTick = 0;
 float g_camera[3]{};   // camera position of the latest update (probes are camera-relative)
 
 // Species `index` of the planet's fish: always the same animal (life_common.h "endemic species").
+// Each living planet also rolls an evolutionary biosphere bias from its worldSeed so different oceans feel distinct
+// (modern reef-rich, Devonian/Mesozoic armored seas, Burgess Shale Cambrian seas, or a rich mix).
 Species makeSpecies(int index)
 {
+    Rng pr = Life::speciesRng(Life::kFishGroup, -2);
+    const float era = pr.next();
+    // clade weights: { Teleost, Placoderm, Anomalocaris, Pikaia, Marella }
+    static const float kEraWeights[4][Fauna::kPlans] = {
+        { 42, 22, 12, 12, 12 },   // balanced exo-ocean mix
+        { 24, 46, 10, 10, 10 },   // Devonian / Mesozoic armored seas
+        { 18, 17, 25, 20, 20 },   // Burgess Shale Cambrian explosion seas
+        { 62, 16,  7,  8,  7 },   // modern reef-rich seas
+    };
+    const int eraIdx = era < 0.35f ? 0 : era < 0.60f ? 1 : era < 0.85f ? 2 : 3;
+    const float* wts = kEraWeights[eraIdx];
+
     Rng r = Life::speciesRng(Life::kFishGroup, index);
     Species s;
-    s.length = std::exp(r.range(std::log(0.07f), std::log(0.45f))) * g_cfg.size;
-    s.height = r.next() < 0.15f ? r.range(0.5f, 0.7f) : r.range(0.16f, 0.42f);   // some disc-shaped oddities
-    s.width = r.range(0.3f, 0.65f);
-    s.tail = r.range(0.14f, 0.36f);
-    s.stripes = r.next() < 0.4f ? 0.0f : std::floor(r.range(2.0f, 7.99f));
-    s.shimmer = r.range(0.35f, 1.0f);
-    const float hue = r.next();
-    const bool brilliant = r.next() < 0.25f;
-    hsv(hue, r.range(0.45f, 0.9f), brilliant ? r.range(0.5f, 0.75f) : r.range(0.15f, 0.45f), s.back);
-    const float bellyHue = r.next() < 0.3f ? hue + 0.5f : hue + r.range(-0.06f, 0.06f);
-    hsv(bellyHue, r.range(0.1f, 0.5f), r.range(0.65f, 0.95f), s.belly);
-    const float base = s.length / (std::max)(0.05f, g_cfg.size);   // unscaled length decides the school size
-    // shoal size: log-uniform from a lone fish up to the largest shoal this size of fish forms (small fish up to
-    // kMaxShoal, the biggest about 6), so singles and pairs are common and huge shoals rare
-    const float t = std::clamp((base - 0.07f) / 0.38f, 0.0f, 1.0f);
-    s.most = std::exp(std::log(static_cast<float>(Fauna::kMaxShoal)) * (1.0f - t) + std::log(6.0f) * t);
-    s.cruise = (0.35f + 2.2f * s.length) * g_cfg.speed;
+    float pick = r.next() * 100.0f;
+    s.plan = Fauna::kPlans - 1;
+    for (int i = 0; i < Fauna::kPlans; ++i) {
+        pick -= wts[i];
+        if (pick <= 0.0f) {
+            s.plan = i;
+            break;
+        }
+    }
+
+    switch (s.plan) {
+    case Fauna::kPlacoderm: {
+        // Armored "plaque" fish: broad flat head shield, bone/bronze/slate/olive plates, heavier cruisers in small groups
+        s.length = r.logRange(0.24f, 0.78f) * g_cfg.size;
+        s.height = r.range(0.18f, 0.27f);
+        s.width = r.range(0.60f, 0.85f);
+        s.tail = r.range(0.26f, 0.38f);
+        s.stripes = r.range(6.0f, 11.0f);   // armor plate scale in PS
+        s.shimmer = r.range(0.25f, 0.60f);
+        static const float kHues[] = { 0.08f, 0.12f, 0.22f, 0.56f, 0.04f };   // ochre, bronze, olive, slate-blue, iron-rust
+        const float hue = kHues[static_cast<int>(r.next() * 5.0f) % 5] + r.range(-0.03f, 0.03f);
+        hsv(hue, r.range(0.22f, 0.52f), r.range(0.28f, 0.52f), s.back);
+        hsv(hue + r.range(-0.04f, 0.04f), r.range(0.12f, 0.32f), r.range(0.55f, 0.78f), s.belly);
+        s.most = r.range(2.0f, 8.0f);
+        s.cruise = (0.30f + 1.35f * s.length) * g_cfg.speed;
+        break;
+    }
+    case Fauna::kAnomalocaris: {
+        // Burgess Shale radiodont: segmented oval trunk + metachronal lateral flaps + grasping arms; solitary/small groups
+        s.length = r.logRange(0.26f, 0.72f) * g_cfg.size;
+        s.height = r.range(0.10f, 0.15f);
+        s.width = r.range(1.6f, 2.3f);      // flattened wide body
+        s.tail = r.range(0.20f, 0.30f);
+        s.stripes = r.range(8.0f, 13.0f);   // trunk segments
+        s.shimmer = r.range(0.30f, 0.75f);
+        static const float kHues[] = { 0.03f, 0.08f, 0.96f, 0.50f, 0.78f };   // terracotta, amber, crimson, bronze-teal, plum
+        const float hue = kHues[static_cast<int>(r.next() * 5.0f) % 5] + r.range(-0.03f, 0.03f);
+        hsv(hue, r.range(0.45f, 0.78f), r.range(0.32f, 0.58f), s.back);
+        hsv(hue + 0.04f, r.range(0.30f, 0.58f), r.range(0.62f, 0.86f), s.belly);
+        s.most = r.range(1.0f, 5.0f);
+        s.cruise = (0.32f + 1.50f * s.length) * g_cfg.speed;
+        break;
+    }
+    case Fauna::kPikaia: {
+        // Burgess Shale ribbon-fin swimmer: slender undulating blade, translucent fin-fold, myomere chevrons, antennae
+        s.length = r.logRange(0.14f, 0.48f) * g_cfg.size;
+        s.height = r.range(0.11f, 0.18f);
+        s.width = r.range(0.28f, 0.48f);
+        s.tail = r.range(0.16f, 0.28f);
+        s.stripes = r.range(10.0f, 16.0f);  // chevron myomere density
+        s.shimmer = r.range(0.55f, 1.0f);
+        static const float kHues[] = { 0.47f, 0.54f, 0.92f, 0.11f, 0.72f };   // jade, icy-cyan, rosy-pearl, amber, lavender
+        const float hue = kHues[static_cast<int>(r.next() * 5.0f) % 5] + r.range(-0.04f, 0.04f);
+        hsv(hue, r.range(0.30f, 0.62f), r.range(0.42f, 0.72f), s.back);
+        hsv(hue + r.range(-0.05f, 0.05f), r.range(0.18f, 0.42f), r.range(0.75f, 0.96f), s.belly);
+        s.most = r.range(4.0f, 28.0f);
+        s.cruise = (0.35f + 1.85f * s.length) * g_cfg.speed;
+        break;
+    }
+    case Fauna::kMarella: {
+        // Burgess Shale spined arthropod: arched metallic-chitin carapace + dramatic swept spines + split telson
+        s.length = r.logRange(0.10f, 0.36f) * g_cfg.size;
+        s.height = r.range(0.12f, 0.18f);
+        s.width = r.range(1.25f, 1.85f);
+        s.tail = r.range(0.20f, 0.30f);
+        s.stripes = r.range(8.0f, 14.0f);   // chitin segments
+        s.shimmer = r.range(0.65f, 1.0f);
+        static const float kHues[] = { 0.58f, 0.50f, 0.76f, 0.07f, 0.95f };   // cobalt, gunmetal-teal, bronze-violet, copper, ruby
+        const float hue = kHues[static_cast<int>(r.next() * 5.0f) % 5] + r.range(-0.03f, 0.03f);
+        hsv(hue, r.range(0.40f, 0.78f), r.range(0.28f, 0.55f), s.back);
+        hsv(hue + 0.06f, r.range(0.28f, 0.55f), r.range(0.58f, 0.85f), s.belly);
+        s.most = r.range(4.0f, 22.0f);
+        s.cruise = (0.40f + 2.0f * s.length) * g_cfg.speed;
+        break;
+    }
+    default: {   // kTeleost: refined familiar schooling fish with coherent natural reef/pelagic palettes
+        s.length = r.logRange(0.07f, 0.44f) * g_cfg.size;
+        s.height = r.next() < 0.18f ? r.range(0.48f, 0.68f) : r.range(0.17f, 0.40f);   // some deep-bodied reef discs
+        s.width = r.range(0.30f, 0.60f);
+        s.tail = r.range(0.16f, 0.36f);
+        s.stripes = r.next() < 0.35f ? 0.0f : std::floor(r.range(3.0f, 8.99f));
+        s.shimmer = r.range(0.45f, 1.0f);
+        struct ReefPal { float bh, bs, bv, lh, ls, lv; };
+        static const ReefPal kReef[] = {
+            { 0.57f, 0.62f, 0.40f, 0.55f, 0.16f, 0.90f },   // mackerel silver-blue
+            { 0.11f, 0.85f, 0.72f, 0.14f, 0.35f, 0.95f },   // butterflyfish gold
+            { 0.03f, 0.82f, 0.62f, 0.08f, 0.28f, 0.92f },   // anthias coral-orange
+            { 0.48f, 0.72f, 0.48f, 0.52f, 0.20f, 0.88f },   // chromis turquoise
+            { 0.74f, 0.68f, 0.48f, 0.13f, 0.55f, 0.92f },   // royal gramma violet/gold
+            { 0.34f, 0.52f, 0.36f, 0.36f, 0.18f, 0.84f },   // kelp sea-green
+        };
+        const ReefPal& p = kReef[static_cast<int>(r.next() * 6.0f) % 6];
+        hsv(p.bh + r.range(-0.04f, 0.04f), std::clamp(p.bs + r.range(-0.12f, 0.12f), 0.15f, 0.95f),
+            std::clamp(p.bv + r.range(-0.10f, 0.12f), 0.18f, 0.82f), s.back);
+        hsv(p.lh + r.range(-0.04f, 0.04f), std::clamp(p.ls + r.range(-0.08f, 0.10f), 0.08f, 0.65f),
+            std::clamp(p.lv + r.range(-0.08f, 0.05f), 0.65f, 0.96f), s.belly);
+        const float base = s.length / (std::max)(0.05f, g_cfg.size);
+        const float t = std::clamp((base - 0.07f) / 0.38f, 0.0f, 1.0f);
+        s.most = std::exp(std::log(static_cast<float>(Fauna::kMaxShoal)) * (1.0f - t) + std::log(6.0f) * t);
+        s.cruise = (0.35f + 2.2f * s.length) * g_cfg.speed;
+        break;
+    }
+    }
     return s;
 }
 
@@ -443,7 +544,7 @@ int Fauna::update(const float camPos[3], float surfaceZ, const float forward[3],
             o.pos[3] = sp.length * f.lenScale;
             o.dir[3] = f.phase;
             o.colBack[3] = sp.shimmer;
-            o.colBelly[3] = shoal.seed;
+            o.colBelly[3] = static_cast<float>(sp.plan) + shoal.seed * 0.99f;   // floor = plan 0..4, frac = seed
             o.shape[0] = sp.height;
             o.shape[1] = sp.width;
             o.shape[2] = sp.tail;

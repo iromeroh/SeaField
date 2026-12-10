@@ -36,6 +36,7 @@ struct Config
     float windEffect{ 1.0f };         // 0..1: how much the weather's wind grows, speeds and steepens the waves
     float refraction{ 1.0f };         // what is above the surface, seen from below, wavers with the waves (0 = off)
     float lamp{ 1.0f };               // the helmet light's strength on our creatures (0 = off)
+    float lampBeam{ 1.0f };           // volumetric scatter plume of the diver's lamp beam in water (0 = off)
 };
 
 // Main thread, every frame: the water state from UnderwaterFx.

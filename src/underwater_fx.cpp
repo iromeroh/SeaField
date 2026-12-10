@@ -923,10 +923,23 @@ bool playerPosition(float out[3])
     }
 }
 
-// The helmet light: the player's animation graph bool bHelmetLightIsOn (the game's own setter, ID 101156, keeps it):
-// actor +0x60 is the animation graph holder, its vfunc +0xA0 reads a graph bool by name; the name is the game's
-// BSFixedString at ID 889180 (research/FINDINGS.md "Helmet light").
+// The helmet light / headlamp: Starfield's authoritative player light toggle is the global bool at Address Library
+// ID 897022 (0x145ED40C7 on 1.16.244, toggled by PlayerCharacter::ToggleHelmetLight ID 102919 and read by
+// SetHelmetLight ID 102922). It stays accurate whether the player wears a spacesuit helmet, wears the Aquatic
+// Rebreather, is bare-headed, or swims in first or third person. The animation graph bool bHelmetLightIsOn
+// (actor +0x60 vfunc +0xA0, BSFixedString at ID 889180) only exists when a spacesuit helmet graph is active, so it
+// is kept as a fallback if ID 897022 cannot be resolved (research/FINDINGS.md "Helmet light").
 using GraphBoolFn = bool (*)(void* holder, const void* name, bool* out);
+
+bool readLampGlobal(const void* addr, bool& value)
+{
+    __try {
+        value = *static_cast<const volatile bool*>(addr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
 
 bool readGraphBool(void* player, const void* name, bool& value)
 {
@@ -945,25 +958,45 @@ bool readGraphBool(void* player, const void* name, bool& value)
 
 bool helmetLightOn()
 {
-    static const void* name = nullptr;
-    static bool failed = false;
-    if (failed) return false;
-    if (!name) {
+    static const void* globalFlag = nullptr;
+    static bool globalTried = false;
+    static const void* graphName = nullptr;
+    static bool graphTried = false;
+
+    if (!globalTried) {
+        globalTried = true;
         try {
-            name = reinterpret_cast<const void*>(REL::Relocation<std::uintptr_t>{ REL::ID(889180) }.address());
+            globalFlag = reinterpret_cast<const void*>(REL::Relocation<std::uintptr_t>{ REL::ID(897022) }.address());
         } catch (...) {
-            failed = true;
-            g_logger->warn("[lamp] helmet light name unavailable (Address Library): lamp off");
-            return false;
+            g_logger->warn("[lamp] global lamp state unavailable (ID 897022): falling back to graph bool");
         }
     }
+    if (!graphTried) {
+        graphTried = true;
+        try {
+            graphName = reinterpret_cast<const void*>(REL::Relocation<std::uintptr_t>{ REL::ID(889180) }.address());
+        } catch (...) {
+            if (!globalFlag) {
+                g_logger->warn("[lamp] helmet light unavailable (Address Library): lamp off");
+            }
+        }
+    }
+
+    bool globalOn = false;
+    const bool haveGlobal = globalFlag && readLampGlobal(globalFlag, globalOn);
+    bool graphOn = false;
     auto* player = RE::PlayerCharacter::GetSingleton();
-    bool on = false;
-    if (!player || !readGraphBool(player, name, on)) return false;
+    const bool haveGraph = player && graphName && readGraphBool(player, graphName, graphOn);
+    if (!haveGlobal && !haveGraph) return false;
+
+    const bool on = haveGlobal ? (globalOn || graphOn) : graphOn;
     static int last = -1;
     if (static_cast<int>(on) != last && g_config.diagnostics) {
         last = on;
-        g_logger->info(on ? "[lamp] helmet light on" : "[lamp] helmet light off");
+        char line[128];
+        std::snprintf(line, sizeof(line), "[lamp] helmet light %s (global=%d/%d graph=%d/%d)", on ? "on" : "off",
+                      haveGlobal ? 1 : 0, globalOn ? 1 : 0, haveGraph ? 1 : 0, graphOn ? 1 : 0);
+        g_logger->info(line);
     }
     return on;
 }

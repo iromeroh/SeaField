@@ -8,7 +8,7 @@ loglevel = info
 ; true / false: diving (false = vanilla swimming, the mod only logs)
 enabled = true
 ; true / false: a status line in PlayerDiving.log every second while you swim
-diagnostics = true
+diagnostics = false
 ; hold to swim down / up: a letter, or a virtual-key code (0x20 = Space). Both stand down while a free camera is on
 dive_key = C
 rise_key = 0x20
@@ -37,7 +37,7 @@ take_over_margin = 0.25
 ; true / false: the whole underwater look
 enabled = true
 ; true / false: a status line in PlayerDiving.log every 2 s while underwater (handy when tuning)
-diagnostics = true
+diagnostics = false
 ; metres: how far below the surface the camera must be before the underwater look switches on
 start_depth = 0.05
 ; how fast the look switches on/off when the camera crosses the surface (per second; 20 = instantly)
@@ -105,6 +105,8 @@ surface_blend = 0.85
 refraction = 1.0
 ; the helmet light reveals the true colours of the creatures up close (0 = off, 1 = normal, 2 = strong)
 lamp = 1.0
+; volumetric underwater scatter plume / cone of the diver's lamp beam (0 = off, 1 = normal, 2 = strong)
+lamp_beam = 1.0
 ; brightness of the sun's glare through the surface
 glint = 20
 ; --- surface waves seen from below (they follow the weather's wind) ---
@@ -127,8 +129,9 @@ shaft_shadows = 1.0
 near_plane = 0.1
 
 [Fauna]
-; Shoals of fish drawn underwater (our own drawing, not game creatures): each shoal is a randomly generated species
-; (size, body shape, tail, stripes, colours, shimmer). They keep their distance and flee when you come close.
+; Shoals of swimmers drawn underwater (our own drawing, not game creatures): each planet has its own endemic species
+; across 5 evolutionary clades (reef teleosts, Devonian/Mesozoic armored placoderms, and Burgess Shale Cambrian
+; Anomalocaris, Pikaia ribbon-fins, and Marella spined arthropods). They keep their distance and flee when you approach.
 ; true / false
 enabled = true
 ; how many shoals swim around you at once on the liveliest worlds (0..16)
@@ -156,7 +159,7 @@ brightness = 1.0
 
 [Jellies]
 ; Jelly-like drifters (our own drawing): translucent pulsing bells trailing tentacles, glowing more at night and in
-; deep water; some carry rainbow comb bands. Slow and unafraid: you can swim right up to them.
+; deep water; some carry rainbow comb bands. They drift calmly and slowly pulse away if you swim right up to them.
 ; Only on living planets when [Fauna] living_planets_only = true. true / false
 enabled = true
 ; how many jellies drift around you at once on the liveliest worlds (0..32)
@@ -171,11 +174,14 @@ glow = 1.0
 brightness = 1.0
 ; metres: where new jellies appear (they fade in; in clear water farther out, where the water hides them)
 spawn_distance = 22
+; metres: minimum seabed depth before jellies appear (0 in shallow pools; pelagic giants require min_depth + 10 m)
+min_depth = 8.0
 
 [Seabed]
 ; Life on the seabed (our own drawing): anemone-like polyps and sea pens that pull into the sand when you come
-; close and come out again after you leave, starfish and sea cucumbers creeping slowly. They appear where the
-; seabed is in view and then stay put while you are around. Only on living planets as above. true / false
+; close and come out again after you leave, plus starfish, deep-sea cucumbers, and Burgess Shale crawlers
+; (Hallucigenia, iridescent Wiwaxia, five-eyed Opabinia). They appear where the seabed is in view and stay put while
+; you are around. Only on living planets as above. true / false
 enabled = true
 ; how many seabed beings are kept around you on the liveliest worlds (0..192)
 count = 120

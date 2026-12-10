@@ -177,6 +177,7 @@ void applyShaderKey(const std::string& key, const std::string& value)
         else if (key == "surface_blend") c.surfaceBlend = std::stof(value);
         else if (key == "refraction") c.refraction = std::stof(value);
         else if (key == "lamp") c.lamp = std::stof(value);
+        else if (key == "lamp_beam") c.lampBeam = std::stof(value);
         else if (key == "shafts") c.shafts = std::stof(value);
         else if (key == "shaft_scale") c.shaftScale = std::stof(value);
         else if (key == "shaft_shadows") c.shaftShadows = std::stof(value);
@@ -222,6 +223,7 @@ void applyDrifterKey(const std::string& key, const std::string& value)
         else if (key == "glow") c.glow = std::stof(value);
         else if (key == "brightness") c.brightness = std::stof(value);
         else if (key == "spawn_distance") c.spawnDistance = std::stof(value);
+        else if (key == "min_depth") c.minDepth = std::stof(value);
         else g_logger.warn("Unknown [Jellies] key '" + key + "'.");
     } catch (const std::exception&) {
         g_logger.warn("Invalid [Jellies] value for '" + key + "': '" + value + "'.");

@@ -32,17 +32,17 @@ constexpr std::size_t kExecuteSlot = 7;
 constexpr int kSceneSlot = 2;
 constexpr int kDepthSlot = 6;
 constexpr UINT kRing = 64;
-// the water's 48 + fishParams + camOffset (w: lamp strength) + lifeParams + lamp position; the root signature
-// holds at most 64 DWORDs, the descriptor table takes one
+// the water's 52 (including lampBeam) + fishParams (4) + lifeParams (4) + camOffset (3) = 63;
+// the root signature holds at most 64 DWORDs, the descriptor table takes one
 constexpr UINT kFishConstants = 63;
 constexpr UINT kFishSlots = 8;        // upload ring of fish instance buffers (frames in flight, generously)
-constexpr UINT kFishVerts = 489;      // body 10 x 8 quads (480) + forked tail (6) + dorsal fin (3)
+constexpr UINT kFishVerts = 768;      // body 12 x 8 quads (576) + clade fins/flaps/spines/appendages (192)
 constexpr UINT kFishTable = 6;        // per draw: depth, fish, probes, jellies, beings (SRV), results (UAV)
-constexpr UINT kJellyVerts = 2304;    // bell 6 x 16 quads (576) + 24 tentacles x 12 segments (1728)
-constexpr UINT kBeingVerts = 930;     // polyp: column 180 + disc 30 + 24 tentacles x 5 segments (720)
+constexpr UINT kJellyVerts = 4320;    // bell 10 x 24 quads (1440) + 24 tentacles x 20 segments (2880)
+constexpr UINT kBeingVerts = 1056;    // polyp/pen 930, hallucigenia 1008, wiwaxia 936, cucumber 792, opabinia 744
 constexpr int kProbeEntries = Fauna::kMaxProbes + Drifters::kMax + Benthos::kSamples + Benthos::kSnaps;
 constexpr UINT kProbeLag = 4;         // probe results are read this many frames after they were drawn
-constexpr UINT kNumConstants = 48;   // 12 float4, see the shader cbuffer   // descriptor ring (frames in flight x draws per frame, generously)
+constexpr UINT kNumConstants = 52;    // 13 float4, see the shader cbuffer
 constexpr D3D12_RESOURCE_STATES kSceneState =
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
@@ -622,13 +622,14 @@ cbuffer Params : register(b0)
     float4 inscDepth;    // xyz water colour at the camera depth, w camera depth below the surface (m)
     float4 sunDay;       // xyz direction towards the (refracted) sun, w daylight 0..1
     float4 surfGlint;    // xyz sky colour just below the surface, w glint brightness
-    float4 row0;         // NiCamera worldToCam rows (xyz used)
+    float4 row0;         // NiCamera worldToCam row 0 (xyz); w = volumetric lamp beam plume strength (0 = off)
     float4 row1;
     float4 row3;
     float4 misc;         // x max distance, y time (s), z shafts 0..1, w shaft frequency (1/m)
     float4 camScreen;    // xy camera world xy (wrapped), z width, w height
     float4 misc2;        // x surface blend 0..1, y camera ok (0 = no; else 1 + shaft shadow strength), z wave steepness, w wave speed
     float4 waves;        // x wave frequency multiplier, yz wind direction (world xy), w refraction strength (0 = off)
+    float4 lampBeam;     // xyz camera-relative lamp position, w lamp illumination strength on creatures (0 = off)
 };
 
 float4 VS(uint id : SV_VertexID) : SV_Position
@@ -680,8 +681,8 @@ float ign(float2 px) { return frac(52.9829189 * frac(dot(px, float2(0.06711056, 
 
 // Sunlight blocked above the water (piers, cliffs, hulls, rocks standing out), screen-space: from the point where a
 // shaft enters the water (camera-relative, on the surface), step towards the sun in air and look for geometry above
-// the surface in the way. The depth buffer has it wherever it shows on screen (through the surface from below);
-// off screen nothing is known and the light passes. misc2.y = 1 + strength (0 = no camera). 0 lit .. 1 blocked.
+// the surface in the way. Five contiguous geometric bands cover 0.58..24.5 m with no dead zones; smooth fades on
+// wave-crest height, depth thickness, and viewport edges prevent popping. misc2.y = 1 + strength (0 = no camera).
 float sunBlocked(float3 entry, float jitter)
 {
     float strength = misc2.y - 1;
@@ -691,22 +692,40 @@ float sunBlocked(float3 entry, float jitter)
     float3 air = s2 < 0.98 ? float3(sxy, sqrt(1 - s2)) : normalize(float3(sxy, 0.14));
     float l3 = length(row3.xyz);
     float blocked = 0;
-    const float reach[4] = { 1.5, 4, 10, 24 };
-    [unroll] for (int j = 0; j < 4; ++j)
+    const float reach[5] = { 0.85, 1.8, 3.8, 8.2, 17.5 };
+    [unroll] for (int j = 0; j < 5; ++j)
     {
-        float len = reach[j] * (0.75 + 0.5 * jitter);
-        float3 q = entry + air * len;
-        float w = dot(row3.xyz, q);
-        if (w <= 0.05 * l3) continue;                   // behind the camera
-        float2 ndc = float2(dot(row0.xyz, q), dot(row1.xyz, q)) / w;
-        if (abs(ndc.x) >= 1 || abs(ndc.y) >= 1) continue;
-        int2 px = int2((ndc.x * 0.5 + 0.5) * camScreen.z, (0.5 - ndc.y * 0.5) * camScreen.w);
-        float raw = depthTex.Load(int3(px, 0));
-        if (raw <= 0) continue;
-        float zq = w / l3, zs = cNear.w / raw;          // view depths: the test point, the scene there
-        if (zs >= zq - 0.1 || zs < zq - (2 + len * 0.6)) continue;   // in front of it, and not far in front
-        if (q.z * (zs / zq) < inscDepth.w - 0.1) continue;          // that scene point is under water: no
-        blocked = 1;
+        if (blocked < 0.98)
+        {
+            float jStep = frac(jitter + j * 0.6180339);   // decorrelated per-band jitter (overlapping 0.58..24.5 m)
+            float len = reach[j] * (0.68 + 0.72 * jStep);
+            float3 q = entry + air * len;
+            float w = dot(row3.xyz, q);
+            if (w > 0.15 * l3)
+            {
+                float2 ndc = float2(dot(row0.xyz, q), dot(row1.xyz, q)) / w;
+                float edge = max(abs(ndc.x), abs(ndc.y));
+                if (edge < 1.0)
+                {
+                    int2 px = int2((ndc.x * 0.5 + 0.5) * camScreen.z, (0.5 - ndc.y * 0.5) * camScreen.w);
+                    float raw = depthTex.Load(int3(px, 0));
+                    if (raw > 0)
+                    {
+                        float zq = w / l3, zs = cNear.w / raw;
+                        float dz = zq - zs;
+                        float thick = 1.0 + len * 0.30;
+                        if (dz > 0.12 && dz < thick)
+                        {
+                            float sceneZ = q.z * (zs / zq);
+                            float aboveWater = smoothstep(inscDepth.w + 0.25, inscDepth.w + 0.85, sceneZ);
+                            float depthFade = smoothstep(0.12, 0.35, dz) * smoothstep(thick, thick * 0.65, dz);
+                            float edgeFade = smoothstep(1.0, 0.82, edge);
+                            blocked = max(blocked, aboveWater * depthFade * edgeFade);
+                        }
+                    }
+                }
+            }
+        }
     }
     return blocked * saturate(strength);
 }
@@ -773,7 +792,8 @@ PSOut PS(float4 pos : SV_Position)
             float sharp = 1 / (1 + depthP * 0.05);                  // beams blur out with depth
             float f = focus(entry, misc.w, misc.y);
             // something above the water in the sun's way: no beams there, and a little darker than open water
-            if ((i & 3) == 0) lit = 1 - sunBlocked(float3(p.xy + shift, h0), jitter);
+            if (i <= 2 || i == 4 || i == 7 || i == 11)
+                lit = 1 - sunBlocked(float3(p.xy + shift, h0), frac(jitter + i * 0.381966));
             acc += ((f - 0.2) * lit - 0.12 * (1 - lit)) * sharp * exp(-dot(kd, 0.333.xxx) * depthP) * w;
             wsum += w;
         }
@@ -782,7 +802,45 @@ PSOut PS(float4 pos : SV_Position)
         shaftLight = inscDepth.xyz * beams * toward * misc.z * sunDay.w * 6.0 * (1 - exp(-dot(c, 0.333.xxx) * span));
     }
 
-    float3 add = max(insc + shaftLight, 0);
+    // volumetric underwater lamp beam plume: 8 jittered steps along the view ray up to scene/surface depth (zero cost
+    // when lamp is off). In 1st person, slightly offset the emitter right/down from the eye so the cone reads with true
+    // 3D perspective; in 3rd person it originates directly at the diver's head.
+    float3 beamLight = 0;
+    if (row0.w > 0 && path > 0.28)
+    {
+        float3 right = normalize(row0.xyz);
+        float3 camUp = normalize(row1.xyz);
+        float3 origin = lampBeam.xyz;
+        float fp = smoothstep(0.65, 0.30, length(origin));
+        origin += (right * 0.14 - camUp * 0.12 + fwd * 0.08) * fp;
+        float s0 = 0.25;
+        float span = min(path, 16.0);
+        float ds = (span - s0) / 8.0;
+        float jitter = ign(pos.xy + float2(7.3, 13.7));
+        float3 sc = clamp(c, 0.055.xxx, 0.45.xxx);
+        float3 accB = 0;
+        [unroll] for (int i = 0; i < 8; ++i)
+        {
+            float s = s0 + (i + jitter) * ds;
+            float3 p = d * s;
+            float3 rel = p - origin;
+            float dl = max(length(rel), 0.1);
+            float spot = dot(rel / dl, fwd);
+            float cone = smoothstep(0.84, 0.965, spot) + 0.22 * smoothstep(0.62, 0.90, spot);
+            if (cone > 1e-4)
+            {
+                float3 atten = exp(-c * (dl * 0.85 + s * 0.85));
+                float falloff = 1.0 / (0.35 + 0.22 * dl * dl);
+                float nearFade = smoothstep(0.25, 1.15, dl);
+                float mote = 0.78 + 0.44 * vnoise((camScreen.xy + p.xy) * 1.4 + float2(p.z * 1.1, -misc.y * 0.18));
+                accB += sc * atten * (cone * falloff * nearFade * mote * ds);
+            }
+        }
+        float adapt = 0.45 + 0.55 * min(1.0, dot(inscDepth.xyz, 1.0.xxx) * 3.0 + 0.25);
+        beamLight = accB * float3(0.92, 0.97, 1.0) * (0.28 * row0.w * adapt);
+    }
+
+    float3 add = max(insc + shaftLight + beamLight, 0);
     float3 mult = t;
     if (beyondSurface)
     {
@@ -849,11 +907,10 @@ cbuffer Params : register(b0)
 {
     float4 cNear;  float4 kdStr;  float4 inscDepth;  float4 sunDay;  float4 surfGlint;
     float4 row0;   float4 row1;   float4 row3;       float4 misc;    float4 camScreen;
-    float4 misc2;  float4 waves;
+    float4 misc2;  float4 waves;  float4 lampBeam;
     float4 fishParams;   // x brightness, y shimmer, z probe tag, w seabed shadow strength
-    float4 camOffset;    // xyz worldToCam rows 0, 1, 3 applied to the camera position (translation), w lamp strength
     float4 lifeParams;   // x jelly glow, y seabed glow, z jelly brightness, w seabed brightness
-    float3 lampPos;      // the helmet light's position (camera-relative)
+    float3 camOffset;    // xyz worldToCam rows 0, 1, 3 applied to the camera position (translation)
 };
 
 struct VSOut
@@ -876,18 +933,18 @@ float3 lightHue(float3 c, float3 down)
     return down * (dot(c, lum) / max(dot(down, lum), 1e-4));
 }
 // The helmet light: a white spot from the diver's head along the view. Its light loses colour on the way out
-// through the water (exp(-c * distance)); the way back to the eye is the usual fog. Up close it shows the true
-// colours that the blue-green daylight at depth hides.
+// through the water; the way back to the eye is the usual fog. Up close and mid-range it reveals the vivid true
+// colours that deep-water absorption hides.
 float3 lampLight(float3 N, float3 wpos)
 {
-    if (camOffset.w <= 0) return 0;
-    float3 toL = lampPos - wpos;
+    if (lampBeam.w <= 0) return 0;
+    float3 toL = lampBeam.xyz - wpos;
     float dl = max(length(toL), 0.05);
     float3 L = toL / dl;
     float spot = dot(-L, normalize(row3.xyz));
-    float cone = smoothstep(0.78, 0.94, spot) + 0.12 * smoothstep(0.45, 0.78, spot);
-    float3 reach = exp(-cNear.xyz * dl) / (1 + 0.035 * dl * dl);
-    return camOffset.w * 3.0 * cone * reach * saturate(dot(N, L) * 0.8 + 0.2);
+    float cone = smoothstep(0.72, 0.93, spot) + 0.22 * smoothstep(0.35, 0.75, spot);
+    float3 reach = exp(-cNear.xyz * dl * 0.72) / (1 + 0.025 * dl * dl);
+    return lampBeam.w * 4.8 * cone * reach * saturate(dot(N, L) * 0.78 + 0.22);
 }
 // Deep water: daylight fades (down = exp(-Kd * depth)), so life there shows by its own light. 0 above 8 m .. 1 at
 // 38 m below the surface.
@@ -916,8 +973,8 @@ float ign(float2 px) { return frac(52.9829189 * frac(dot(px, float2(0.06711056, 
 
 // Sunlight blocked above the water (piers, cliffs, hulls, rocks standing out), screen-space: from the point where a
 // shaft enters the water (camera-relative, on the surface), step towards the sun in air and look for geometry above
-// the surface in the way. The depth buffer has it wherever it shows on screen (through the surface from below);
-// off screen nothing is known and the light passes. misc2.y = 1 + strength (0 = no camera). 0 lit .. 1 blocked.
+// the surface in the way. Five contiguous geometric bands cover 0.58..24.5 m with no dead zones; smooth fades on
+// wave-crest height, depth thickness, and viewport edges prevent popping. misc2.y = 1 + strength (0 = no camera).
 float sunBlocked(float3 entry, float jitter)
 {
     float strength = misc2.y - 1;
@@ -927,22 +984,40 @@ float sunBlocked(float3 entry, float jitter)
     float3 air = s2 < 0.98 ? float3(sxy, sqrt(1 - s2)) : normalize(float3(sxy, 0.14));
     float l3 = length(row3.xyz);
     float blocked = 0;
-    const float reach[4] = { 1.5, 4, 10, 24 };
-    [unroll] for (int j = 0; j < 4; ++j)
+    const float reach[5] = { 0.85, 1.8, 3.8, 8.2, 17.5 };
+    [unroll] for (int j = 0; j < 5; ++j)
     {
-        float len = reach[j] * (0.75 + 0.5 * jitter);
-        float3 q = entry + air * len;
-        float w = dot(row3.xyz, q);
-        if (w <= 0.05 * l3) continue;                   // behind the camera
-        float2 ndc = float2(dot(row0.xyz, q), dot(row1.xyz, q)) / w;
-        if (abs(ndc.x) >= 1 || abs(ndc.y) >= 1) continue;
-        int2 px = int2((ndc.x * 0.5 + 0.5) * camScreen.z, (0.5 - ndc.y * 0.5) * camScreen.w);
-        float raw = depthTex.Load(int3(px, 0));
-        if (raw <= 0) continue;
-        float zq = w / l3, zs = cNear.w / raw;          // view depths: the test point, the scene there
-        if (zs >= zq - 0.1 || zs < zq - (2 + len * 0.6)) continue;   // in front of it, and not far in front
-        if (q.z * (zs / zq) < inscDepth.w - 0.1) continue;          // that scene point is under water: no
-        blocked = 1;
+        if (blocked < 0.98)
+        {
+            float jStep = frac(jitter + j * 0.6180339);   // decorrelated per-band jitter (overlapping 0.58..24.5 m)
+            float len = reach[j] * (0.68 + 0.72 * jStep);
+            float3 q = entry + air * len;
+            float w = dot(row3.xyz, q);
+            if (w > 0.15 * l3)
+            {
+                float2 ndc = float2(dot(row0.xyz, q), dot(row1.xyz, q)) / w;
+                float edge = max(abs(ndc.x), abs(ndc.y));
+                if (edge < 1.0)
+                {
+                    int2 px = int2((ndc.x * 0.5 + 0.5) * camScreen.z, (0.5 - ndc.y * 0.5) * camScreen.w);
+                    float raw = depthTex.Load(int3(px, 0));
+                    if (raw > 0)
+                    {
+                        float zq = w / l3, zs = cNear.w / raw;
+                        float dz = zq - zs;
+                        float thick = 1.0 + len * 0.30;
+                        if (dz > 0.12 && dz < thick)
+                        {
+                            float sceneZ = q.z * (zs / zq);
+                            float aboveWater = smoothstep(inscDepth.w + 0.25, inscDepth.w + 0.85, sceneZ);
+                            float depthFade = smoothstep(0.12, 0.35, dz) * smoothstep(thick, thick * 0.65, dz);
+                            float edgeFade = smoothstep(1.0, 0.82, edge);
+                            blocked = max(blocked, aboveWater * depthFade * edgeFade);
+                        }
+                    }
+                }
+            }
+        }
     }
     return blocked * saturate(strength);
 }
@@ -967,7 +1042,8 @@ float3 shaftsTo(float3 wpos, float2 px)
         float2 entry = camScreen.xy + p.xy + shift;
         float w = exp(-dot(c, 0.333.xxx) * s);
         float sharp = 1 / (1 + depthP * 0.05);
-        if ((i & 3) == 0) lit = 1 - sunBlocked(float3(p.xy + shift, h0), jitter);
+        if (i <= 2 || i == 4 || i == 7 || i == 11)
+            lit = 1 - sunBlocked(float3(p.xy + shift, h0), frac(jitter + i * 0.381966));
         acc += ((focus(entry, misc.w, misc.y) - 0.2) * lit - 0.12 * (1 - lit)) * sharp *
                exp(-dot(kd, 0.333.xxx) * depthP) * w;
         wsum += w;
@@ -976,71 +1052,411 @@ float3 shaftsTo(float3 wpos, float2 px)
     float toward = 0.4 + 0.6 * pow(saturate(dot(d, sun)), 2);
     return inscDepth.xyz * beams * toward * misc.z * sunDay.w * 6.0 * (1 - exp(-dot(c, 0.333.xxx) * span)) * kdStr.w;
 }
+// Match the water pass's volumetric lamp plume in front of creatures so they sit naturally inside the beam (4 steps).
+float3 lampPlumeTo(float3 wpos, float2 px)
+{
+    if (row0.w <= 0) return 0;
+    float dist = max(length(wpos), 1e-3);
+    if (dist <= 0.28) return 0;
+    float3 d = wpos / dist;
+    float3 fwd = normalize(row3.xyz);
+    float3 right = normalize(row0.xyz);
+    float3 camUp = normalize(row1.xyz);
+    float3 origin = lampBeam.xyz;
+    float fp = smoothstep(0.65, 0.30, length(origin));
+    origin += (right * 0.14 - camUp * 0.12 + fwd * 0.08) * fp;
+    float s0 = 0.25, span = min(dist, 16.0);
+    float ds = (span - s0) / 4.0;
+    float jitter = ign(px + float2(7.3, 13.7));
+    float3 c = cNear.xyz;
+    float3 sc = clamp(c, 0.055.xxx, 0.45.xxx);
+    float3 accB = 0;
+    [unroll] for (int i = 0; i < 4; ++i)
+    {
+        float s = s0 + (i + jitter) * ds;
+        float3 p = d * s;
+        float3 rel = p - origin;
+        float dl = max(length(rel), 0.1);
+        float spot = dot(rel / dl, fwd);
+        float cone = smoothstep(0.84, 0.965, spot) + 0.22 * smoothstep(0.62, 0.90, spot);
+        if (cone > 1e-4)
+        {
+            float3 atten = exp(-c * (dl * 0.85 + s * 0.85));
+            float falloff = 1.0 / (0.35 + 0.22 * dl * dl);
+            float nearFade = smoothstep(0.25, 1.15, dl);
+            accB += sc * atten * (cone * falloff * nearFade * ds);
+        }
+    }
+    float adapt = 0.45 + 0.55 * min(1.0, dot(inscDepth.xyz, 1.0.xxx) * 3.0 + 0.25);
+    return accB * float3(0.92, 0.97, 1.0) * (0.28 * row0.w * adapt) * kdStr.w;
+}
 
-static const uint S = 10;
+)"
+R"(
+// ---- swimmers (src/fauna.cpp): 5 evolutionary clades in one instanced draw (kFishVerts = 768) ----
+//   0 Teleost (refined)    1 Placoderm (armored plaque fish)   2 Anomalocaris (metachronal flaps + arms + fan)
+//   3 Pikaia (ribbon-fin)  4 Marella (spined arthropod)
+static const uint S = 12;
 static const uint R = 8;
-static const uint BODY = S * R * 6;
+static const uint BODY = S * R * 6;   // 576 body vertices; 576..767 = 192 appendage vertices (32 quads)
 static const uint cu[6] = { 0, 1, 1, 0, 1, 0 };
 static const uint cr[6] = { 0, 0, 1, 0, 1, 1 };
 
-float profile(float u)
+float fishProfile(float u)
 {
-    float a = 0.05 + 0.92 * u;
-    return pow(saturate(sin(3.14159 * a)), 0.6) * (1 - 0.55 * u * u) + 0.04;
+    return pow(saturate(sin(3.14159 * u)), 0.58) * (1 - 0.52 * u * u);
 }
-float bend(float u, float phase, float L) { return 0.09 * L * (0.15 + u * u) * sin(phase - 5.5 * u); }
+float fishBend(uint plan, float u, float phase, float L)
+{
+    if (plan == 1)   // Placoderm: armored head carapace (u < 0.32) stays rigid; flexes behind neck joint
+    {
+        float flex = saturate((u - 0.32) / 0.68);
+        return 0.075 * L * pow(flex, 1.5) * sin(phase - 4.8 * flex);
+    }
+    if (plan == 2) return 0.015 * L * u * sin(phase - 3.5 * u);            // Anomalocaris: flaps propel, trunk glides
+    if (plan == 3) return 0.10 * L * (0.12 + 0.88 * u) * sin(phase - 6.8 * u);   // Pikaia: sinuous full-body S-wave
+    if (plan == 4) return 0.045 * L * u * u * sin(phase - 5.0 * u);        // Marella: stiff cephalon, flexing thorax
+    return 0.085 * L * (0.15 + u * u) * sin(phase - 5.4 * u);              // Teleost
+}
+
+// Helper: emit one quad vertex from 4 local corners p00, p10, p11, p01
+float3 quadCorner(uint corner, float3 p00, float3 p10, float3 p11, float3 p01)
+{
+    uint iu = cu[corner], iv = cr[corner];
+    return iv == 0 ? (iu == 0 ? p00 : p10) : (iu == 0 ? p01 : p11);
+}
 
 VSOut VS(uint vid : SV_VertexID, uint iid : SV_InstanceID)
 {
     Fish f = fishes[iid];
+    uint plan = min((uint)floor(f.belly.w), 4u);
     float L = f.pos.w;
     float H0 = f.shape.x * L * 0.5;
     float phase = f.dir.w;
-    float3 lp, ln;
-    float u, fin = 0;
+    float3 lp = 0, ln = float3(0, 1, 0);
+    float u = 0, fin = 0;
+    bool degen = false;
+
     if (vid < BODY)
     {
         uint quad = vid / 6, corner = vid % 6;
         uint s = quad / R, r = quad % R;
         u = (s + cu[corner]) / (float)S;
         float th = (r + cr[corner]) / (float)R * 6.28318;
-        float h = H0 * profile(u);
-        float w = h * f.shape.y;
-        lp = float3(L * (0.5 - u), w * cos(th) + bend(u, phase, L), h * sin(th));
-        float nose = u < 0.2 ? (0.2 - u) / 0.2 * max(h, w) * 1.5 : 0;
-        ln = normalize(float3(nose, h * cos(th), w * sin(th)) + 1e-6);
+        float ct = cos(th), st = sin(th);
+        float b = fishBend(plan, u, phase, L);
+        if (plan == 1)   // Placoderm: broad flattened horseshoe cephalic shield + dorsal ridge + tapering trunk
+        {
+            float shield = exp(-pow((u - 0.19) / 0.17, 2));
+            float bh = H0 * pow(saturate(sin(3.14159 * u)), 0.52) * (1 - 0.58 * u * u);
+            float w = bh * (0.62 + 1.55 * shield);
+            float z = bh * (st < 0 ? st * 0.55 : st * (1.18 + 0.25 * shield));
+            if (st > 0.7) z += 0.018 * L * ((st - 0.7) / 0.3) * (1 - 0.6 * u);
+            lp = float3(L * (0.5 - u), w * ct + b, z);
+            ln = normalize(float3(u < 0.2 ? (0.2 - u) * max(bh, w) * 6 : 0, max(bh, 1e-4) * ct, max(w, 1e-4) * st) + 1e-6);
+        }
+        else if (plan == 2)   // Anomalocaris: flattened segmented oval trunk with subtle vertical pitch ripple
+        {
+            float env = pow(saturate(sin(3.14159 * u)), 0.52);
+            float seg = 1 + 0.05 * sin(u * f.shape.w * 6.28318) * (1 - abs(2 * u - 1));
+            float w = 0.115 * L * env * seg;
+            float h = 0.055 * L * env * seg;
+            float zw = 0.014 * L * sin(phase - 4.5 * u) * u;
+            lp = float3(L * (0.46 - u * 0.88), w * ct + b, h * st + zw);
+            ln = normalize(float3(u < 0.15 ? (0.15 - u) * w * 6 : 0, max(h, 1e-4) * ct, max(w, 1e-4) * st) + 1e-6);
+        }
+        else if (plan == 3)   // Pikaia: slender laterally compressed lancelet blade
+        {
+            float env = pow(saturate(sin(3.14159 * u)), 0.52);
+            float h = H0 * env * (1 - 0.35 * u);
+            float w = h * f.shape.y;
+            lp = float3(L * (0.5 - u), w * ct + b, h * st);
+            ln = normalize(float3(u < 0.18 ? (0.18 - u) * h * 6 : 0, max(h, 1e-4) * ct, max(w, 1e-4) * st) + 1e-6);
+        }
+        else if (plan == 4)   // Marella: arched segmented cephalic shield tapering into narrow thorax
+        {
+            float head = exp(-pow((u - 0.16) / 0.16, 2));
+            float cap = pow(saturate(sin(3.14159 * u)), 0.45);
+            float seg = 1 + 0.08 * sin(u * f.shape.w * 6.28318);
+            float w = L * cap * (0.04 + 0.17 * head + 0.09 * (1 - u) * seg) * (1 - 0.72 * pow(u, 2.2));
+            float h = L * cap * (0.045 + 0.04 * head) * (1 - 0.62 * u) * seg;
+            float z = h * (st < 0 ? 0.35 * st : st * 1.15);
+            lp = float3(L * (0.45 - u * 0.90), w * ct + b, z);
+            ln = normalize(float3(u < 0.18 ? (0.18 - u) * w * 5 : 0, max(h, 1e-4) * ct, max(w, 1e-4) * st) + 1e-6);
+        }
+        else   // Teleost: classic countershaded streamlined profile (closed smooth nose)
+        {
+            float h = H0 * fishProfile(u);
+            float w = h * f.shape.y;
+            lp = float3(L * (0.5 - u), w * ct + b, h * st);
+            float nose = u < 0.2 ? (0.2 - u) / 0.2 * max(h, w) * 1.5 : 0;
+            ln = normalize(float3(nose, max(h, 1e-4) * ct, max(w, 1e-4) * st) + 1e-6);
+        }
     }
     else
     {
         fin = 1;
         uint k = vid - BODY;
+        uint q = k / 6, corner = k % 6;
         float tl = f.shape.z * L;
         float x0 = -0.5 * L;
-        if (k < 6)   // forked tail: (centre, upper tip, notch), (centre, notch, lower tip)
+        if (plan == 0)   // Teleost: forked/lunate tail (2 quads), dorsal (1), anal (1), pectorals (2) = 6 quads
         {
-            uint c = k % 3;
-            float2 pts[6] = { float2(0, 0), float2(tl, 0.75 * tl), float2(0.55 * tl, 0),
-                              float2(0, 0), float2(0.55 * tl, 0), float2(tl, -0.75 * tl) };
-            float2 q = pts[k];
-            u = 1 + q.x / max(L, 1e-3) * 1.4;
-            lp = float3(x0 - q.x, bend(u, phase, L), q.y);
+            if (q < 2)
+            {
+                float sgn = q == 0 ? 1 : -1;
+                float b0 = fishBend(0, 1.0, phase, L), b1 = fishBend(0, 1.18, phase, L), b2 = fishBend(0, 1.38, phase, L);
+                lp = quadCorner(corner,
+                                float3(x0, b0, 0),
+                                float3(x0 - tl * 0.55, b1, 0),
+                                float3(x0 - tl, b2, sgn * 0.78 * tl),
+                                float3(x0 - tl * 0.24, b1, sgn * 0.26 * tl));
+                u = 1.15;
+            }
+            else if (q == 2)   // dorsal fin
+            {
+                float b0 = fishBend(0, 0.28, phase, L), b1 = fishBend(0, 0.68, phase, L);
+                lp = quadCorner(corner,
+                                float3(L * 0.22, b0, H0 * fishProfile(0.28)),
+                                float3(L * -0.18, b1, H0 * fishProfile(0.68)),
+                                float3(L * -0.08, b1, H0 * fishProfile(0.58) + 0.42 * tl),
+                                float3(L * 0.14, b0, H0 * fishProfile(0.36) + 0.50 * tl));
+                u = 0.48;
+            }
+            else if (q == 3)   // anal fin
+            {
+                float b0 = fishBend(0, 0.58, phase, L), b1 = fishBend(0, 0.80, phase, L);
+                lp = quadCorner(corner,
+                                float3(L * -0.08, b0, -H0 * fishProfile(0.58)),
+                                float3(L * -0.30, b1, -H0 * fishProfile(0.80)),
+                                float3(L * -0.24, b1, -H0 * fishProfile(0.74) - 0.26 * tl),
+                                float3(L * -0.12, b0, -H0 * fishProfile(0.62) - 0.22 * tl));
+                u = 0.68;
+            }
+            else if (q < 6)    // paired pectoral fins
+            {
+                float sgn = q == 4 ? 1 : -1;
+                float u0 = 0.26, b0 = fishBend(0, u0, phase, L), b1 = fishBend(0, u0 + 0.16, phase, L);
+                float w0 = H0 * fishProfile(u0) * f.shape.y * 0.85;
+                lp = quadCorner(corner,
+                                float3(L * (0.5 - u0), sgn * w0 + b0, -0.35 * H0),
+                                float3(L * (0.5 - u0 - 0.12), sgn * w0 + b1, -0.25 * H0),
+                                float3(L * (0.5 - u0 - 0.22), sgn * (w0 + 0.16 * L) + b1, -0.45 * H0),
+                                float3(L * (0.5 - u0 - 0.12), sgn * (w0 + 0.24 * L) + b0, -0.58 * H0));
+                ln = float3(0, 0, 1);
+                u = 0.34;
+            }
+            else degen = true;
         }
-        else         // dorsal fin
+        else if (plan == 1)   // Placoderm: asymmetric heterocercal tail (2), dorsal crest (1), armored pectoral spines (2)
         {
-            uint c = k - 6;
-            float us[3] = { 0.3, 0.62, 0.36 };
-            u = us[c];
-            float top = H0 * profile(u) + (c == 2 ? f.shape.z * L * 0.45 : 0);
-            lp = float3(L * (0.5 - u), bend(u, phase, L), top);
+            if (q == 0)   // long swept upper heterocercal lobe
+            {
+                float b0 = fishBend(1, 0.95, phase, L), b1 = fishBend(1, 1.12, phase, L), b2 = fishBend(1, 1.38, phase, L);
+                lp = quadCorner(corner,
+                                float3(x0 + 0.03 * L, b0, 0.01 * L),
+                                float3(x0 - tl * 0.35, b1, -0.02 * tl),
+                                float3(x0 - tl * 0.78, b2, 0.16 * tl),
+                                float3(x0 - tl * 1.15, b2, 0.54 * tl));
+                u = 1.2;
+            }
+            else if (q == 1)   // smaller lower lobe
+            {
+                float b0 = fishBend(1, 0.96, phase, L), b1 = fishBend(1, 1.15, phase, L);
+                lp = quadCorner(corner,
+                                float3(x0 + 0.02 * L, b0, -0.01 * L),
+                                float3(x0 - tl * 0.35, b1, -0.02 * tl),
+                                float3(x0 - tl * 0.52, b1, -0.34 * tl),
+                                float3(x0 - tl * 0.18, b0, -0.22 * tl));
+                u = 1.15;
+            }
+            else if (q == 2)   // low armored dorsal plate crest
+            {
+                float b0 = fishBend(1, 0.44, phase, L), b1 = fishBend(1, 0.72, phase, L);
+                lp = quadCorner(corner,
+                                float3(L * 0.06, b0, H0 * 0.85),
+                                float3(L * -0.22, b1, H0 * 0.52),
+                                float3(L * -0.18, b1, H0 * 0.52 + 0.065 * L),
+                                float3(L * 0.00, b0, H0 * 0.85 + 0.075 * L));
+                u = 0.56;
+                fin = 0;   // shade with armor plates
+            }
+            else if (q < 5)   // rigid Bothriolepis swept armored pectoral spines
+            {
+                float sgn = q == 3 ? 1 : -1;
+                lp = quadCorner(corner,
+                                float3(L * 0.26, sgn * 0.12 * L, -0.02 * L),
+                                float3(L * 0.14, sgn * 0.10 * L, -0.03 * L),
+                                float3(L * -0.02, sgn * 0.29 * L, -0.055 * L),
+                                float3(L * 0.12, sgn * 0.24 * L, -0.025 * L));
+                ln = float3(0, 0, 1);
+                u = 0.32;
+                fin = 0;   // armored
+            }
+            else degen = true;
         }
-        ln = float3(0, 1, 0);
+        else if (plan == 2)   // Anomalocaris: 18 lateral metachronal flaps, 5 tail fan blades, 8 arm segs, 1 eye pair = 32 quads
+)"
+R"(
+        {
+            if (q < 18)
+            {
+                float sgn = (q % 2) == 0 ? 1 : -1;
+                uint fl = q / 2;   // 0..8 front to back
+                float u0 = 0.18 + fl * 0.072, u1 = u0 + 0.095;
+                float env = sin(3.14159 * (fl + 1) / 10.0);
+                float span = (0.14 + 0.17 * env) * L;
+                // Metachronal wave running head-to-tail along the overlapping flaps!
+                float w0 = sin(phase * 0.85 - fl * 0.72) * 0.052 * L * env;
+                float w1 = sin(phase * 0.85 - (fl + 0.8) * 0.72) * 0.052 * L * env;
+                float yr = 0.085 * L * pow(saturate(sin(3.14159 * u0)), 0.52);
+                lp = quadCorner(corner,
+                                float3(L * (0.46 - u0 * 0.88), sgn * yr, 0),
+                                float3(L * (0.46 - u1 * 0.88), sgn * yr * 0.95, 0),
+                                float3(L * (0.46 - (u1 + 0.03) * 0.88), sgn * (yr + span * 0.92), w1),
+                                float3(L * (0.46 - (u0 + 0.02) * 0.88), sgn * (yr + span), w0));
+                ln = normalize(float3(0, -sgn * 0.2, 1));
+                u = u0;
+            }
+            else if (q < 23)   // 5-blade trilobed tail fan
+            {
+                int bIdx = (int)(q - 18) - 2;   // -2 .. +2
+                float ang = bIdx * 0.40;
+                float al = ang - 0.18, ar = ang + 0.18;
+                float rf = (abs(bIdx) == 1 ? 0.25 : 0.21) * L;
+                float dz = abs(bIdx) * 0.022 * L;
+                float xt = L * (0.46 - 0.88);
+                lp = quadCorner(corner,
+                                float3(xt + 0.02 * L, 0, 0),
+                                float3(xt - rf * cos(al), rf * sin(al), dz),
+                                float3(xt - rf * 1.08 * cos(ang), rf * 1.08 * sin(ang), dz * 1.2),
+                                float3(xt - rf * cos(ar), rf * sin(ar), dz));
+                ln = float3(0, 0, 1);
+                u = 1.05;
+            }
+            else if (q < 31)   // twin curved segmented frontal grasping appendages (4 segments each)
+            {
+                uint arm = (q - 23) / 4, seg = (q - 23) % 4;
+                float sgn = arm == 0 ? 1 : -1;
+                float s0 = seg * 0.25, s1 = (seg + 1) * 0.25;
+                float curl = 0.15 * sin(phase * 0.35);
+                float3 c0 = float3(0.45 * L + 0.16 * L * sin(s0 * (2.0 + curl)),
+                                   sgn * (0.045 * L + 0.025 * L * sin(s0 * 2.4)),
+                                   -0.01 * L - 0.10 * L * pow(s0, 1.7));
+                float3 c1 = float3(0.45 * L + 0.16 * L * sin(s1 * (2.0 + curl)),
+                                   sgn * (0.045 * L + 0.025 * L * sin(s1 * 2.4)),
+                                   -0.01 * L - 0.10 * L * pow(s1, 1.7));
+                float r0 = 0.022 * L * (1 - 0.65 * s0), r1 = 0.022 * L * (1 - 0.65 * s1);
+                lp = quadCorner(corner,
+                                c0 + float3(0, 0, r0), c1 + float3(0, 0, r1),
+                                c1 - float3(0, 0, r1), c0 - float3(0, 0, r0));
+                ln = float3(0, sgn, 0.3);
+                u = 0.05;
+                fin = 0;   // chitin shaded
+            }
+            else   // stalked eyes (q == 31, two triangles = left & right eye stalks)
+            {
+                float sgn = corner < 3 ? 1 : -1;
+                uint c = corner % 3;
+                float3 ec = float3(0.39 * L, sgn * 0.105 * L, 0.036 * L);
+                float er = 0.024 * L;
+                float3 offs[3] = { float3(er, 0, 0), float3(-er, 0, er), float3(-er, 0, -er) };
+                lp = ec + offs[c];
+                ln = float3(0, sgn, 0.5);
+                u = 0.02;
+                fin = 2;   // dark glossy eye marker
+            }
+        }
+        else if (plan == 3)   // Pikaia: continuous dorsal + ventral fin-folds (24 quads) + twin head antennae (8 quads)
+        {
+            if (q < 24)
+            {
+                float sgn = q < 12 ? 1 : -1;
+                uint sg = q % 12;
+                float u0 = sg / 12.0, u1 = (sg + 1) / 12.0;
+                float b0 = fishBend(3, u0, phase, L), b1 = fishBend(3, u1, phase, L);
+                float h0 = H0 * pow(saturate(sin(3.14159 * u0)), 0.52) * (1 - 0.35 * u0);
+                float h1 = H0 * pow(saturate(sin(3.14159 * u1)), 0.52) * (1 - 0.35 * u1);
+                float fh0 = (0.042 + 0.055 * sin(3.14159 * u0)) * L * (0.25 + 0.75 * u0);
+                float fh1 = (0.042 + 0.055 * sin(3.14159 * u1)) * L * (0.25 + 0.75 * u1);
+                float rw0 = 0.016 * L * sin(phase - 8.2 * u0), rw1 = 0.016 * L * sin(phase - 8.2 * u1);
+                lp = quadCorner(corner,
+                                float3(L * (0.5 - u0), b0, sgn * h0 * 0.9),
+                                float3(L * (0.5 - u1), b1, sgn * h1 * 0.9),
+                                float3(L * (0.5 - u1), b1 + rw1, sgn * (h1 + fh1)),
+                                float3(L * (0.5 - u0), b0 + rw0, sgn * (h0 + fh0)));
+                u = 0.5 * (u0 + u1);
+            }
+            else if (q < 32)   // twin sweeping head antennae (4 segments each)
+            {
+                uint ant = (q - 24) / 4, sg = (q - 24) % 4;
+                float sgn = ant == 0 ? 1 : -1;
+                float s0 = sg * 0.25, s1 = (sg + 1) * 0.25;
+                float b0 = fishBend(3, 0, phase, L);
+                float3 p0 = float3(0.48 * L + 0.14 * L * s0 - 0.05 * L * s0 * s0,
+                                   b0 + sgn * (0.012 * L + 0.11 * L * pow(s0, 1.3)),
+                                   0.02 * L + 0.05 * L * sin(s0 * 2.2));
+                float3 p1 = float3(0.48 * L + 0.14 * L * s1 - 0.05 * L * s1 * s1,
+                                   b0 + sgn * (0.012 * L + 0.11 * L * pow(s1, 1.3)),
+                                   0.02 * L + 0.05 * L * sin(s1 * 2.2));
+                float r0 = 0.009 * L * (1 - 0.75 * s0), r1 = 0.009 * L * (1 - 0.75 * s1);
+                lp = quadCorner(corner,
+                                p0 + float3(0, 0, r0), p1 + float3(0, 0, r1),
+                                p1 - float3(0, 0, r1), p0 - float3(0, 0, r0));
+                u = 0.02;
+            }
+            else degen = true;
+        }
+        else   // Marella: 4 long curved swept-back cephalic spines (6 segs each = 24 quads) + split telson (2 quads)
+        {
+            if (q < 24)
+            {
+                uint spIdx = q / 6, sg = q % 6;
+                float sgn = (spIdx % 2) == 0 ? 1 : -1;
+                bool upper = spIdx >= 2;
+                float spread = upper ? 0.24 : 0.34;
+                float lift = upper ? 0.13 : 0.05;
+                float slen = upper ? 0.64 : 0.78;
+                float s0 = sg / 6.0, s1 = (sg + 1) / 6.0;
+                float3 p0 = float3(0.36 * L - slen * L * s0, sgn * (0.06 * L + spread * L * sin(s0 * 1.9)),
+                                   0.02 * L + lift * L * sin(s0 * 2.1));
+                float3 p1 = float3(0.36 * L - slen * L * s1, sgn * (0.06 * L + spread * L * sin(s1 * 1.9)),
+                                   0.02 * L + lift * L * sin(s1 * 2.1));
+                float r0 = 0.017 * L * (1 - 0.82 * s0), r1 = 0.017 * L * (1 - 0.82 * s1);
+                lp = quadCorner(corner,
+                                p0 + float3(0, 0, r0), p1 + float3(0, 0, r1),
+                                p1 - float3(0, 0, r1), p0 - float3(0, 0, r0));
+                ln = float3(0, sgn * 0.4, 0.9);
+                u = s0;
+            }
+            else if (q < 26)   // split telson fork
+            {
+                float sgn = q == 24 ? 1 : -1;
+                float xt = -0.45 * L;
+                float b0 = fishBend(4, 1.0, phase, L), b1 = fishBend(4, 1.22, phase, L);
+                lp = quadCorner(corner,
+                                float3(xt + 0.02 * L, b0, 0),
+                                float3(xt - 0.06 * L, b0 + sgn * 0.02 * L, 0),
+                                float3(xt - 0.24 * L, b1 + sgn * 0.12 * L, 0),
+                                float3(xt - 0.20 * L, b1 + sgn * 0.16 * L, 0.01 * L));
+                ln = float3(0, 0, 1);
+                u = 1.1;
+            }
+            else degen = true;
+        }
+    }
+    VSOut o;
+    if (degen)
+    {
+        o.pos = float4(0, 0, 0, 1);
+        o.wpos = 0; o.n = float3(0, 0, 1); o.u = 0; o.id = iid; o.fin = 0;
+        return o;
     }
     float3 fw = f.dir.xyz;
     float3 side = cross(float3(0, 0, 1), fw);
     side = length(side) < 1e-3 ? float3(0, 1, 0) : normalize(side);
     float3 up = cross(fw, side);
     float3 wr = f.pos.xyz + fw * lp.x + side * lp.y + up * lp.z;
-    VSOut o;
     o.wpos = wr;
     o.n = fw * ln.x + side * ln.y + up * ln.z;
     o.u = u;
@@ -1051,12 +1467,15 @@ VSOut VS(uint vid : SV_VertexID, uint iid : SV_InstanceID)
     o.pos = float4(dot(row0.xyz, wr) + camOffset.x, dot(row1.xyz, wr) + camOffset.y, cNear.w * length(row3.xyz), w);
     return o;
 }
-
+)"
+R"(
 float4 PS(VSOut i) : SV_Target
 {
     float raw = depthTex.Load(int3(i.pos.xy, 0));
     if (i.pos.z < raw) discard;   // behind the scene
     Fish f = fishes[i.id];
+    uint plan = min((uint)floor(f.belly.w), 4u);
+    float seed = frac(f.belly.w);
     float d = max(length(i.wpos), 1e-3);
     float3 V = -i.wpos / d;
     float3 N = normalize(i.n);
@@ -1068,33 +1487,85 @@ float4 PS(VSOut i) : SV_Target
     float3 sun = sunDay.xyz;
     float3 skyBelow = surfGlint.xyz;
 
-    // countershaded body (dark back, light belly), optional bars, plainer fins
     float top = saturate(0.5 + 0.8 * dot(N, float3(0, 0, 1)));
     float3 albedo = lerp(f.belly.rgb, f.back.rgb, top);
-    if (i.fin > 0.5) albedo = lerp(f.back.rgb, f.belly.rgb, 0.3) * 0.8;
-    else if (f.shape.w > 0)
+    if (i.fin > 1.5)   // glossy dark eye (Anomalocaris)
     {
-        float st = frac(i.u * f.shape.w + f.belly.w * 7);
-        albedo *= lerp(1, 0.45, smoothstep(0.35, 0.45, st) * smoothstep(0.75, 0.65, st) * top);
+        albedo = float3(0.03, 0.05, 0.06);
+    }
+    else if (plan == 1)   // Placoderm: polygonal bony armor plates / suture lines on head & trunk
+    {
+        if (i.fin > 0.5) albedo = lerp(f.back.rgb, f.belly.rgb, 0.35) * 0.85;
+        else
+        {
+            float2 pg = float2(i.u * f.shape.w, top * 5.0);
+            float2 cell = floor(pg), fc = frac(pg);
+            // staggered hexagonal/polygonal plate sutures
+            float stagger = (frac(cell.y * 0.5) > 0.25) ? 0.5 : 0.0;
+            float2 fp = frac(pg + float2(stagger, 0)) - 0.5;
+            float edge = max(abs(fp.x), abs(fp.y) * 0.85 + abs(fp.x) * 0.35);
+            float suture = smoothstep(0.39, 0.48, edge);
+            albedo *= lerp(1.06, 0.38, suture * (i.u < 0.42 ? 1.0 : 0.65));
+            // subtle dark dorsal eye orbits near u ~ 0.14
+            float eye = smoothstep(0.055, 0.025, length(float2(i.u - 0.14, top - 0.72)));
+            albedo = lerp(albedo, float3(0.04, 0.04, 0.04), eye * 0.85);
+        }
+    }
+    else if (plan == 2)   // Anomalocaris: segmented chitin trunk bands + translucent warm-edged flaps
+    {
+        if (i.fin > 0.5) albedo = lerp(f.belly.rgb, f.back.rgb, 0.45);
+        else
+        {
+            float band = smoothstep(-0.2, 0.5, sin(i.u * f.shape.w * 6.28318));
+            albedo *= lerp(0.55, 1.1, band);
+        }
+    }
+    else if (plan == 3)   // Pikaia: delicate chevron myomere segments + opalescent translucent fin-fold
+    {
+        if (i.fin > 0.5) albedo = lerp(f.belly.rgb, float3(0.75, 0.96, 0.95), 0.35);
+        else
+        {
+            float chev = sin((i.u + abs(top - 0.5) * 0.35) * f.shape.w * 6.28318);
+            albedo *= lerp(0.62, 1.08, smoothstep(-0.2, 0.5, chev));
+        }
+    }
+    else if (plan == 4)   // Marella: segmented armored carapace + bright spines
+    {
+        if (i.fin > 0.5) albedo = lerp(f.belly.rgb, f.back.rgb, 0.25) * 1.1;
+        else
+        {
+            float seg = smoothstep(-0.3, 0.4, sin(i.u * f.shape.w * 6.28318));
+            albedo *= lerp(0.48, 1.08, seg);
+        }
+    }
+    else   // Teleost: countershaded body + optional bars
+    {
+        if (i.fin > 0.5) albedo = lerp(f.back.rgb, f.belly.rgb, 0.3) * 0.85;
+        else if (f.shape.w > 0)
+        {
+            float st = frac(i.u * f.shape.w + seed * 7);
+            albedo *= lerp(1, 0.45, smoothstep(0.35, 0.45, st) * smoothstep(0.75, 0.65, st) * top);
+        }
     }
     float3 ambient = lightHue(inscDepth.xyz * 0.5 + skyBelow * 0.12 * down * saturate(N.z * 0.5 + 0.5), down);
     float3 diffuse = lightHue(skyBelow * 0.35 * down, down) * saturate(dot(N, sun)) * day;
     float3 col = albedo * (ambient + diffuse + lampLight(N, i.wpos)) * fishParams.x;
 
-    // iridescent scales: a thin-film hue that shifts with the viewing angle, flashing where the flank mirrors the
-    // sun or the bright surface
+    // iridescent scales / metallic chitin sheen (flashes in sunlight AND under the diver's helmet lamp!)
     float ndv = saturate(dot(N, V));
-    float3 film = 0.5 + 0.5 * cos(6.28318 * ((1 - ndv) * 1.6 + f.belly.w + float3(0, 0.33, 0.67)));
+    float3 film = 0.5 + 0.5 * cos(6.28318 * ((1 - ndv) * 1.6 + seed + float3(0, 0.33, 0.67)));
     float3 r = reflect(-V, N);
     float spec = pow(saturate(dot(r, sun)), 30) * day * 3 + pow(saturate(r.z), 4) * 0.25;
-    col += film * (skyBelow * down * spec + inscDepth.xyz * pow(1 - ndv, 3) * 0.6) * f.back.w * fishParams.y *
-           (i.fin > 0.5 ? 0.3 : 1.0);
+    float iridGain = (plan == 4 || plan == 3) ? 1.25 : (plan == 1 ? 0.55 : 1.0);
+    col += film * (skyBelow * down * spec + inscDepth.xyz * pow(1 - ndv, 3) * 0.6 +
+                   lampLight(N, i.wpos) * pow(1 - ndv, 2) * 0.35) * f.back.w * fishParams.y * iridGain *
+           (i.fin > 0.5 && plan != 3 ? 0.35 : 1.0);
 
-    // deep water: most species carry a row of glowing photophores along the lower flank
+    // deep water: many species carry bioluminescent photophores along the flank (or glowing fin margin for Pikaia)
     float deep = deepness(i.wpos);
-    if (deep > 0 && i.fin < 0.5 && f.belly.w > 0.35)
+    if (deep > 0 && i.fin < 0.5 && seed > 0.30)
     {
-        float dots = smoothstep(0.22, 0.08, abs(frac(i.u * (8 + 6 * f.belly.w)) - 0.5));
+        float dots = smoothstep(0.22, 0.08, abs(frac(i.u * (8 + 6 * seed)) - 0.5));
         float row = smoothstep(0.14, 0.04, abs(top - 0.32)) * step(0.12, i.u) * step(i.u, 0.92);
         float3 photo = lerp(float3(0.35, 0.85, 1.0), saturate(f.belly.rgb * 1.5), 0.35);
         col += photo * dots * row * deep * 1.6;
@@ -1106,7 +1577,7 @@ float4 PS(VSOut i) : SV_Target
     float3 k = c - kd * (i.wpos.z / d);
     float3 scatter = abs(k) > 1e-4 ? c / k * (1 - exp(-k * d)) : c * d;
     float3 fogged = col * T + inscDepth.xyz * scatter;
-    return float4(max(lerp(col, fogged, kdStr.w) + shaftsTo(i.wpos, i.pos.xy), 0), 1);
+    return float4(max(lerp(col, fogged, kdStr.w) + shaftsTo(i.wpos, i.pos.xy) + lampPlumeTo(i.wpos, i.pos.xy), 0), 1);
 }
 
 )"
@@ -1190,10 +1661,10 @@ float hash2(float2 p) { return frac(sin(dot(p, float2(12.9898, 78.233))) * 43758
 )"
 R"(
 // ---- jellies (src/drifters.cpp): blended, premultiplied; body plans as drifters.h Plan ----
-static const uint JB_R = 6;
-static const uint JB_S = 16;
+static const uint JB_R = 10;
+static const uint JB_S = 24;
 static const uint JBELL = JB_R * JB_S * 6;
-static const uint JT_M = 12;
+static const uint JT_M = 20;
 
 float pulseC(float ph, float duty)
 {
@@ -1281,68 +1752,75 @@ float3 tentacleAt(Jelly j, uint plan, uint t, float s, float c, float3 up, float
     float R = j.pos.w, H = j.shape.x * R, Lt = j.shape.z * R, n = max(j.shape.y, 1), tm = misc.y;
     float seed = frac(j.shape.w), ph = j.form.y, duty = j.form.z;
     float3 vel = j.vel.xyz;
-    float sw = sin(tm * 1.3 + s * 4 + t * 1.7 + seed * 10), sw2 = cos(tm * 1.1 + s * 3 + t);
-    float3 sway = s1 * sw + s2 * sw2;
+    // Gravity-blended trail direction: tentacles droop gracefully downward when a jelly leans or turns downward
+    // instead of sticking upward out of the water surface.
+    float3 trail = normalize(lerp(-up, float3(0, 0, -1), 0.55 * s));
+    float3 hang = normalize(float3(trail.xy, min(trail.z, -0.25)));
+    float sw = sin(tm * 1.4 - s * 6.0 + t * 1.7 + seed * 10) + 0.32 * sin(tm * 2.5 - s * 11.5 + t * 3.1);
+    float sw2 = cos(tm * 1.15 - s * 5.2 + t * 1.3 + seed * 7) + 0.30 * cos(tm * 2.1 - s * 9.8 + t * 2.3);
+    float3 sway = (s1 * sw + s2 * sw2) * pow(s, 1.35);
     side = 0;
     part = 1;
-    width = R * 0.03 * (1 - 0.8 * s);
+    width = R * 0.045 * (1 - 0.65 * s);
     if (plan == 1)   // four wide curtains from the centre, a delayed wave running down each after a pulse
     {
         float th = (t + 0.5) / 4 * 6.28318 + seed;
         float3 radial = s1 * cos(th) + s2 * sin(th);
         float3 tang = cross(up, radial);
-        float wave = sin(6.28318 * (ph - s * 0.9));
-        width = R * (0.32 - 0.14 * s);
-        float tw = s * 2.0 + t;
+        float wave = sin(6.28318 * (ph - s * 1.15)) + 0.3 * sin(6.28318 * (ph * 2 - s * 2.3));
+        width = R * (0.34 - 0.14 * s);
+        float tw = s * 2.4 + t * 1.3 + sin(tm * 0.5 + t) * 0.35;
         side = tang * cos(tw) + radial * sin(tw);
         part = 3;
-        return radial * R * 0.15 - up * H * 0.7 - up * Lt * s - vel * Lt * s * s * 0.8 + radial * R * 0.6 * s +
-               tang * wave * 0.1 * Lt * s + sway * 0.05 * Lt * s;
+        return radial * R * 0.15 - up * H * 0.7 + hang * Lt * s - vel * Lt * s * s * 0.8 + radial * R * 0.55 * s +
+               tang * wave * 0.1 * Lt * pow(s, 1.2) + sway * 0.05 * Lt;
     }
-    if (plan == 4)   // a bundle of cords at each corner, hanging straight
+    if (plan == 4)   // a bundle of cords at each corner, trailing gracefully
     {
         uint per = max((uint)(n / 4), 1u), corner = t % 4, k = t / 4;
         float th = 0.7854 + 1.5708 * corner + (k - (per - 1) * 0.5) * 0.12;
-        width = R * 0.02;
-        return bellAt(j, plan, 1, th, c, up, s1, s2) - up * Lt * s - vel * Lt * s * s * 0.8 + sway * 0.05 * Lt * s;
+        width = R * 0.032 * (1 - 0.5 * s);
+        return bellAt(j, plan, 1, th, c, up, s1, s2) + hang * Lt * s - vel * Lt * s * s * 0.8 + sway * 0.055 * Lt;
     }
     if (plan == 5)   // a compact cluster of frilled oral arms, lagging behind the pulse and opening a little
     {
         float th = (t + 0.5) / n * 6.28318 + seed * 3;
         float3 radial = s1 * cos(th) + s2 * sin(th);
         float cl = pulseC(ph - 0.15, duty);
-        width = R * 0.17 * (1 - 0.35 * s) * (1 + 0.25 * sin(s * 22 + t));
+        width = R * 0.19 * (1 - 0.32 * s) * (1 + 0.2 * sin(s * 18 + t));
         part = 4;
-        return radial * R * 0.25 - up * H * 0.9 - up * Lt * s + radial * R * 0.3 * s * (0.6 + 0.8 * cl) +
-               sway * 0.04 * Lt * s - vel * Lt * s * s * 0.5;
+        return radial * R * 0.25 - up * H * 0.9 + hang * Lt * s + radial * R * 0.3 * s * (0.6 + 0.8 * cl) +
+               sway * 0.045 * Lt - vel * Lt * s * s * 0.5;
     }
-    if (plan == 6)   // the stem, then clusters dangling from it
+    if (plan == 6)   // the stem, then beaded zooid strands dangling from it
     {
         if (t == 0)
         {
-            width = 0.0015;
+            width = 0.0025;
             return stemAt(j, s, up, s1, s2);
         }
-        float Lc = R * 3;
-        width = R * 0.55 * (1 - 0.5 * s);
+        float fracPos = (t - 0.5) / max(n - 1, 1);
+        float Lc = R * (2.6 + 1.4 * sin(fracPos * 3.14159));
+        width = R * 0.52 * (1 - 0.42 * s);
         part = 2;
-        return stemAt(j, (t - 0.5) / max(n - 1, 1), up, s1, s2) + float3(0, 0, -1) * Lc * s + sway * 0.15 * Lc * s;
+        return stemAt(j, fracPos, up, s1, s2) + float3(0, 0, -1) * Lc * s + sway * 0.14 * Lc;
     }
     if (plan == 7)   // two long fishing tentacles from the flanks
     {
         float th = t * 3.14159 + 1.5708;
         float3 radial = s1 * cos(th) + s2 * sin(th);
-        width = 0.0015;
-        return bellAt(j, plan, 0.45, th, c, up, s1, s2) + radial * Lt * 0.25 * s - up * Lt * 0.4 * s -
-               vel * Lt * s * s + sway * 0.1 * Lt * s;
+        width = 0.0032 * (1 - 0.5 * s);
+        return bellAt(j, plan, 0.45, th, c, up, s1, s2) + radial * Lt * 0.25 * s + trail * Lt * 0.4 * s -
+               vel * Lt * s * s + sway * 0.1 * Lt;
     }
     // classic bell and crown: marginal tentacles from the rim (a crown's first one a very long filament)
     float th = (t + 0.5) / n * 6.28318;
     float3 radial = s1 * cos(th) + s2 * sin(th);
-    float L = (plan == 3 && t == 0) ? Lt * 12 : Lt;
-    if (plan == 3 && t == 0) width = R * 0.015;
-    return bellAt(j, plan, 1, th, c, up, s1, s2) - up * L * s - vel * L * s * s * 0.8 + sway * 0.12 * L * s +
-           radial * R * 0.15 * s;
+    float L = (plan == 3 && t == 0) ? Lt * 12 : Lt * (0.8 + 0.35 * hash2(float2(t, seed * 19)));
+    if (plan == 3 && t == 0) width = R * 0.024 * (1 - 0.5 * s);
+    float pulseWave = sin(6.28318 * (ph - s * 1.1)) * 0.04 * L * pow(s, 1.3);
+    return bellAt(j, plan, 1, th, c, up, s1, s2) + hang * L * s - vel * L * s * s * 0.8 + sway * 0.11 * L +
+           radial * (R * 0.16 * s + pulseWave);
 }
 
 )"
@@ -1365,11 +1843,11 @@ LifeOut VSJelly(uint vid : SV_VertexID, uint iid : SV_InstanceID)
         float3 off = 0;
         if (plan == 6)   // a few small swimming bells in a row, the contraction running back through them
         {
-            if (quad >= 96) return degenerate(iid);
-            uint b = quad / 24, rr = (quad % 24) / 8, sg = quad % 8;
+            if (quad >= 240) return degenerate(iid);
+            uint b = quad / 60, rr = (quad % 60) / 12, sg = quad % 12;
             if (b >= (uint)(j.form.w + 0.5)) return degenerate(iid);
-            u = (rr + cu[corner]) / 3.0;
-            th = (sg + cr[corner]) / 8.0 * 6.28318;
+            u = (rr + cu[corner]) / 5.0;
+            th = (sg + cr[corner]) / 12.0 * 6.28318;
             c = pulseC(j.form.y - b * 0.18, j.form.z);
             off = -up * (b * 1.7 * R);
         }
@@ -1395,25 +1873,28 @@ LifeOut VSJelly(uint vid : SV_VertexID, uint iid : SV_InstanceID)
         float3 side, side1;
         uint part, part1;
         float3 p0 = tentacleAt(j, plan, t, s, c, up, s1, s2, width, side, part);
-        float3 p1 = tentacleAt(j, plan, t, s + 0.04, c, up, s1, s2, width1, side1, part1);
+        float3 p1 = tentacleAt(j, plan, t, s + 0.025, c, up, s1, s2, width1, side1, part1);
         float3 tangent = normalize(p1 - p0 + 1e-6);
-        float w = max(max(width, 0.002), length(j.pos.xyz + p0) * 0.0007);
+        float w = max(max(width, 0.0025), length(j.pos.xyz + p0) * 0.0009);
         float3 sd;
         if (dot(side, side) > 0.5)
         {
             sd = normalize(side - tangent * dot(side, tangent) + 1e-6);
-            n = normalize(cross(sd, tangent));
+            n = normalize(cross(sd, tangent) + sd * sgn * 0.35);
         }
         else
         {
             sd = ribbonSide(j.pos.xyz + p0, tangent);
-            n = -normalize(j.pos.xyz + p0);
+            n = normalize(-normalize(j.pos.xyz + p0) + sd * sgn * 0.85);   // soft cylindrical normal across filament
         }
         lp = p0 + sd * w * sgn;
         o.uv = float2(s, t);
+        o.ao = sgn;   // across-ribbon coordinate -1..+1 for silky/ruffled/beaded alpha in PSJelly
         o.part = part;
     }
     float3 wr = j.pos.xyz + lp;
+    // Never let any bell or tentacle vertex poke above the water surface (surface Z in camera-relative coords is inscDepth.w).
+    wr.z = min(wr.z, inscDepth.w - 0.08);
     o.wpos = wr;
     o.n = n;
     o.pos = clipOf(wr);
@@ -1490,25 +1971,36 @@ float4 PSJelly(LifeOut i) : SV_Target
             alpha = max(alpha, band * 0.6);
         }
     }
-    else if (i.part == 2)   // siphonophore clusters: the visible part of the chain
-    {
-        alpha = op * 0.85 * (1 - 0.4 * u);
-        col += j.glow.rgb * (glowAmt * 1.5 + 0.1);
-    }
-    else if (i.part == 3)   // phantom curtains: opaque enough to read at a distance
-        alpha = op * 0.85 * (1 - 0.4 * u);
-    else if (i.part == 4)   // cauliflower arms
-    {
-        alpha = op * 0.9 * (1 - 0.3 * u);
-        col += j.glow.rgb * glowAmt * 0.3;
-    }
     else
     {
-        alpha = op * 0.5 * (1 - 0.6 * u);
-        col += j.glow.rgb * glowAmt * 0.4;
+        // Soft organic cross-ribbon profiles (i.ao = -1..+1 across ribbon; u = 0 root .. 1 tip): eliminates blocky strips
+        float v = i.ao, av = abs(v);
+        float tipFade = smoothstep(1.0, 0.58, u);
+        if (i.part == 2)   // siphonophore zooid clusters: delicate strung glowing beads instead of solid rectangles
+        {
+            float beadR = 0.24 + 0.68 * (0.5 + 0.5 * sin(u * 26.0 + th * 3.1));
+            float bead = smoothstep(beadR + 0.14, beadR - 0.18, av);
+            float core = exp(-2.5 * v * v);
+            alpha = op * 0.88 * bead * tipFade;
+            col += j.glow.rgb * (glowAmt * (1.2 + 0.9 * core) + 0.12);
+        }
+        else if (i.part == 3 || i.part == 4)   // phantom curtains & cauliflower oral arms: lacy ruffled margins
+        {
+            float lim = 0.68 + 0.24 * sin(u * 28.0 + th * 2.3 - tm * 1.4) + 0.08 * sin(u * 53.0 + th * 4.1);
+            float edge = smoothstep(lim + 0.12, lim - 0.26, av);
+            float rib = 0.55 + 0.45 * exp(-4.0 * v * v);
+            alpha = op * (i.part == 3 ? 0.85 : 0.90) * edge * rib * tipFade;
+            col += j.glow.rgb * glowAmt * (i.part == 3 ? 0.15 + 0.25 * rib : 0.35 * rib);
+        }
+        else   // hair-fine marginal tentacles / box cords / fishing filaments: silky Gaussian cylinder
+        {
+            float cyl = exp(-3.4 * v * v);
+            alpha = op * 0.72 * cyl * tipFade;
+            col += j.glow.rgb * glowAmt * (0.35 + 0.45 * cyl);
+        }
     }
     alpha = min(alpha, 0.92) * saturate(j.vel.w);   // never fully opaque
-    col = max(fogged(col, i.wpos) + shaftsTo(i.wpos, i.pos.xy), 0);
+    col = max(fogged(col, i.wpos) + shaftsTo(i.wpos, i.pos.xy) + lampPlumeTo(i.wpos, i.pos.xy), 0);
     return float4(col * alpha, alpha);
 }
 )"
@@ -1518,7 +2010,10 @@ static const uint BCOL = 180;   // column 3 rings x 10 sides
 static const uint BDISC = 30;   // oral disc 10 triangles
 static const uint BT_M = 5;     // tentacle segments
 static const uint SARM = 48;    // starfish arm: 4 segments x 2 slopes
-static const uint CTUBE = 384;  // cucumber body 8 x 8 quads
+static const uint CTUBE = 576;  // cucumber body 12 x 8 quads (576) + 12 feeding tentacles (216) = 792
+static const uint HTUBE = 360;  // hallucigenia trunk 10 x 6 quads (360) + 16 spines (288) + 16 legs (288) + 6 front (72) = 1008
+static const uint WTUBE = 600;  // wiwaxia dome 10 x 10 quads (600) + 14 curved saber blades (336) = 936
+static const uint OTUBE = 480;  // opabinia trunk 10 x 8 quads (480) + 22 lobes (132) + tail (24) + proboscis (48) + 5 eyes (60) = 744
 
 float3 polypColumn(Being b, float3 up, float3 f, float3 sd, float u, float th, float H, float rc, float3 bend, float sink)
 {
@@ -1582,11 +2077,8 @@ LifeOut VSBeing(uint vid : SV_VertexID, uint iid : SV_InstanceID)
     float3 f = b.fwd.xyz - up * dot(b.fwd.xyz, up);
     f = length(f) > 1e-4 ? normalize(f) : cross(up, float3(0, 1, 0));
     float3 sd = cross(up, f);
-    LifeOut o;
-    o.id = iid;
-    o.part = 0;
-    o.ao = 1;
-    float3 lp, n;
+    LifeOut o = degenerate(iid);
+    float3 lp = 0, n = float3(0, 0, 1);
     if (kind <= 1)
     {
         float H = S * (0.12 + 0.88 * e);
@@ -1662,19 +2154,22 @@ LifeOut VSBeing(uint vid : SV_VertexID, uint iid : SV_InstanceID)
             o.ao = lerp(1.0, 0.5, ee);   // the arm's edge meets the seabed
         }
     }
-    else                  // sea cucumber: a warty body inching along, feeding tentacles at the front
+    else if (kind == 3)   // enriched sea cucumber: ridged warty body + dorsal papillae + feeding tentacles
     {
         if (vid < CTUBE)
         {
             uint quad = vid / 6, corner = vid % 6;
             uint sg = quad / 8, sdn = quad % 8;
-            float s = (sg + cu[corner]) / 8.0, th = (sdn + cr[corner]) / 8.0 * 6.28318;
+            float s = (sg + cu[corner]) / 12.0, th = (sdn + cr[corner]) / 8.0 * 6.28318;
             float r = cucumberRadius(b, s);
-            float3 radial = sd * cos(th) + up * sin(th) * (sin(th) < 0 ? 0.35 : 1);
+            float sth = sin(th);
+            // bolder dorsal papillae bumps along the upper back
+            float ridge = 1 + 0.24 * max(0.0, sth) * (0.5 + 0.5 * sin(s * 26.0 + b.colB.w * 12));
+            float3 radial = sd * cos(th) + up * sth * (sth < 0 ? 0.35 : ridge);
             lp = cucumberSpine(b, up, f, sd, s, r) + radial * r;
-            n = normalize(sd * cos(th) + up * sin(th));
+            n = normalize(sd * cos(th) + up * sth);
             o.uv = float2(s, th);
-            o.ao = 0.3 + 0.7 * saturate(0.55 + 0.6 * sin(th));   // the underside rests on the seabed
+            o.ao = 0.3 + 0.7 * saturate(0.55 + 0.6 * sth);
         }
         else
         {
@@ -1688,16 +2183,257 @@ LifeOut VSBeing(uint vid : SV_VertexID, uint iid : SV_InstanceID)
             float3 ring = sd * cos(phi) + up * sin(phi);
             float3 root = cucumberSpine(b, up, f, sd, 1, rf) + ring * rf * 0.7;
             float3 dir = normalize(f + ring * 0.8);
-            float Lt = b.shape.x * S * 1.2 * e;
+            float Lt = b.shape.x * S * 1.25 * e;
             float3 sway = sd * sin(t * 2 + tt) * 0.1 * Lt * s;
             float3 p0 = root + dir * Lt * s + sway;
             float3 p1 = root + dir * Lt * (s + 0.05) + sway;
             float3 rs = ribbonSide(b.pos.xyz + p0, normalize(p1 - p0 + 1e-6));
-            lp = p0 + rs * max(max(rf * 0.12 * (1 - 0.6 * s), 0.0015), length(b.pos.xyz + p0) * 0.0007) * side;
+            lp = p0 + rs * max(max(rf * 0.13 * (1 - 0.6 * s), 0.0015), length(b.pos.xyz + p0) * 0.0007) * side;
             n = normalize(-normalize(b.pos.xyz + p0) + rs * side * 1.2);
             o.uv = float2(s, tt);
             o.part = 1;
         }
+    }
+    else if (kind == 4)   // Hallucigenia: raised lobopodian trunk + tall V-arched dorsal spines + alternating walking legs
+)"
+R"(
+    {
+        float zBase = S * 0.23;
+        if (vid < HTUBE)
+        {
+            uint quad = vid / 6, corner = vid % 6;
+            uint sg = quad / 6, sdn = quad % 6;
+            float u = (sg + cu[corner]) / 10.0, th = (sdn + cr[corner]) / 6.0 * 6.28318;
+            float head = 1.4 * exp(-pow((u - 0.07) / 0.07, 2));
+            float rad = b.shape.x * S * pow(saturate(sin(3.14159 * u)), 0.45) * (1 + 0.45 * head);
+            float3 cpos = f * S * (0.48 - u * 0.96) + sd * (0.03 * S * sin(u * 5 + ph * 1.6)) +
+                          up * (zBase + 0.03 * S * sin(u * 3.14159));
+            lp = cpos + (sd * cos(th) + up * sin(th)) * rad;
+            n = normalize(sd * cos(th) + up * sin(th));
+            o.uv = float2(u, th);
+            o.ao = 0.6 + 0.4 * saturate(0.5 + 0.5 * sin(th));
+        }
+        else if (vid < HTUBE + 288)   // 16 tall curved dorsal spines (up to 8 pairs, 3 segments each)
+        {
+            uint k = vid - HTUBE;
+            uint sp = k / 18, m = (k % 18) / 6, corner = k % 6;
+            uint pairIdx = sp / 2;
+            if (pairIdx >= (uint)b.shape.y || pairIdx >= 8) return degenerate(iid);
+            float sgn = (sp % 2) == 0 ? 1 : -1;
+            float u = 0.16 + pairIdx * 0.092;
+            float env = (0.72 + 0.35 * sin(3.14159 * pairIdx / max(b.shape.y - 1, 1))) * b.shape.z;
+            float3 root = f * S * (0.48 - u * 0.96) + sd * (0.03 * S * sin(u * 5 + ph * 1.6)) +
+                          up * (zBase + 0.03 * S * sin(u * 3.14159) + b.shape.x * S * 0.5);
+            float s = (m + cu[corner]) / 3.0;
+            float side = cr[corner] ? 1 : -1;
+            float3 p0 = root + f * (-0.05 * S * s * s) + sd * (sgn * (0.015 * S + 0.11 * S * s * env)) +
+                        up * (0.22 * S * s * env - 0.025 * S * s * s);
+            float3 p1 = root + f * (-0.05 * S * (s + 0.06) * (s + 0.06)) +
+                        sd * (sgn * (0.015 * S + 0.11 * S * (s + 0.06) * env)) +
+                        up * (0.22 * S * (s + 0.06) * env - 0.025 * S * (s + 0.06) * (s + 0.06));
+            float3 rs = ribbonSide(b.pos.xyz + p0, normalize(p1 - p0 + 1e-6));
+            float w = max(S * 0.012 * (1 - 0.8 * s), length(b.pos.xyz + p0) * 0.0007);
+            lp = p0 + rs * w * side;
+            n = normalize(-normalize(b.pos.xyz + p0) + rs * side * 1.1);
+            o.uv = float2(s, sp);
+            o.part = 1;   // contrasting ivory/gold dorsal spines (with faint tip glow)
+        }
+        else if (vid < HTUBE + 576)   // 16 alternating walking lobopod stilt-legs (3 segments each)
+        {
+            uint k = vid - HTUBE - 288;
+            uint lg = k / 18, m = (k % 18) / 6, corner = k % 6;
+            uint pairIdx = lg / 2;
+            if (pairIdx >= (uint)b.shape.y || pairIdx >= 8) return degenerate(iid);
+            float sgn = (lg % 2) == 0 ? 1 : -1;
+            float u = 0.16 + pairIdx * 0.092;
+            float3 root = f * S * (0.48 - u * 0.96) + sd * (0.03 * S * sin(u * 5 + ph * 1.6)) +
+                          up * (zBase + 0.02 * S * sin(u * 3.14159));
+            float stride = 0.045 * S * sin(ph * 3.2 - pairIdx * 1.15 + (sgn > 0 ? 0 : 3.14159));
+            float lift = max(0.0, cos(ph * 3.2 - pairIdx * 1.15 + (sgn > 0 ? 0 : 3.14159))) * 0.025 * S;
+            float s = (m + cu[corner]) / 3.0;
+            float side = cr[corner] ? 1 : -1;
+            float3 p0 = root + f * (stride * s) + sd * (sgn * (0.018 * S + 0.065 * S * s)) - up * ((zBase - lift) * s);
+            float3 p1 = root + f * (stride * (s + 0.06)) + sd * (sgn * (0.018 * S + 0.065 * S * (s + 0.06))) -
+                        up * ((zBase - lift) * (s + 0.06));
+            float3 rs = ribbonSide(b.pos.xyz + p0, normalize(p1 - p0 + 1e-6));
+            float w = max(S * 0.010 * (1 - 0.5 * s), length(b.pos.xyz + p0) * 0.0007);
+            lp = p0 + rs * w * side;
+            n = normalize(-normalize(b.pos.xyz + p0) + rs * side * 1.1);
+            o.uv = float2(s, lg);
+            o.part = 2;   // legs
+            o.ao = lerp(0.9, 0.4, s);
+        }
+        else if (vid < HTUBE + 648)   // 6 front feeding tentacles under head (2 segments each)
+        {
+            uint k = vid - HTUBE - 576;
+            uint ft = k / 12, m = (k % 12) / 6, corner = k % 6;
+            float sgn = (ft % 2) == 0 ? 1 : -1;
+            uint rIdx = ft / 2;
+            float3 root = f * (0.41 * S) + up * zBase;
+            float s = (m + cu[corner]) / 2.0;
+            float side = cr[corner] ? 1 : -1;
+            float sw = 0.015 * S * sin(t * 2.5 + ft * 1.4);
+            float3 p0 = root + f * (0.04 * S * s + rIdx * 0.012 * S) + sd * (sgn * (0.012 * S + 0.04 * S * s) + sw) -
+                        up * (0.12 * S * s);
+            float3 p1 = p0 + f * 0.01 * S - up * 0.02 * S;
+            float3 rs = ribbonSide(b.pos.xyz + p0, normalize(p1 - p0 + 1e-6));
+            lp = p0 + rs * max(S * 0.006 * (1 - 0.6 * s), length(b.pos.xyz + p0) * 0.0006) * side;
+            n = normalize(-normalize(b.pos.xyz + p0) + rs * side);
+            o.uv = float2(s, ft);
+            o.part = 2;
+        }
+        else return degenerate(iid);
+    }
+    else if (kind == 5)   // Wiwaxia: domed oval iridescent scale-armored slug + twin rows of sweeping saber blades
+    {
+        if (vid < WTUBE)
+        {
+            uint quad = vid / 6, corner = vid % 6;
+            uint sg = quad / 10, sdn = quad % 10;
+            float u = (sg + cu[corner]) / 10.0, th = (sdn + cr[corner]) / 10.0 * 6.28318;
+            float env = pow(saturate(sin(3.14159 * u)), 0.55);
+            float w = b.shape.x * S * env;
+            float h = b.shape.x * 0.72 * S * env;
+            float sth = sin(th);
+            float z = sth < 0 ? max(0.002, h * (0.18 + 0.18 * sth)) : h * (0.18 + 0.85 * sth);
+            lp = f * S * (0.5 - u) + sd * (w * cos(th)) + up * z;
+            n = normalize(sd * cos(th) * 0.8 + up * max(sth, 0.1));
+            o.uv = float2(u, th);
+            o.ao = 0.35 + 0.65 * saturate(0.45 + 0.7 * sth);
+        }
+        else if (vid < WTUBE + 336)   // up to 14 sweeping saber-like dorsal blades (7 pairs, 4 segments each)
+        {
+            uint k = vid - WTUBE;
+            uint sb = k / 24, m = (k % 24) / 6, corner = k % 6;
+            uint pairIdx = sb / 2;
+            if (pairIdx >= (uint)b.shape.y || pairIdx >= 7) return degenerate(iid);
+            float sgn = (sb % 2) == 0 ? 1 : -1;
+            float u = 0.16 + pairIdx * 0.11;
+            float env = pow(saturate(sin(3.14159 * u)), 0.55) * b.shape.z;
+            float s = (m + cu[corner]) / 4.0;
+            float side = cr[corner] ? 1 : -1;
+            float sw = 0.015 * S * sin(t * 1.4 + pairIdx * 0.9) * s;
+            float3 p0 = f * (S * (0.5 - u) - 0.08 * S * pow(s, 1.5)) +
+                        sd * (sgn * (0.12 * S * env + 0.24 * S * s * env) + sw) +
+                        up * (0.16 * S * env + 0.34 * S * env * sin(s * 1.45));
+            float s2 = s + 0.05;
+            float3 p1 = f * (S * (0.5 - u) - 0.08 * S * pow(s2, 1.5)) +
+                        sd * (sgn * (0.12 * S * env + 0.24 * S * s2 * env) + sw) +
+                        up * (0.16 * S * env + 0.34 * S * env * sin(s2 * 1.45));
+            float3 rs = ribbonSide(b.pos.xyz + p0, normalize(p1 - p0 + 1e-6));
+            float w = max(S * 0.022 * (1 - 0.85 * s), length(b.pos.xyz + p0) * 0.0008);
+            lp = p0 + rs * w * side;
+            n = normalize(-normalize(b.pos.xyz + p0) + rs * side * 1.2);
+            o.uv = float2(s, sb);
+            o.part = 1;   // iridescent bronze/gold saber blades
+        }
+        else return degenerate(iid);
+    }
+    else                  // Opabinia (kind == 6): segmented bottom-skimmer + 11 lobe pairs + V-tail + proboscis + 5 eyes
+    {
+        float zHov = S * 0.13 + 0.015 * S * sin(ph * 1.8);
+        if (vid < OTUBE)
+        {
+            uint quad = vid / 6, corner = vid % 6;
+            uint sg = quad / 8, sdn = quad % 8;
+            float u = (sg + cu[corner]) / 10.0, th = (sdn + cr[corner]) / 8.0 * 6.28318;
+            float env = pow(saturate(sin(3.14159 * u)), 0.52);
+            float seg = 1 + 0.06 * sin(u * 13.0 * 6.28318);
+            float w = b.shape.x * S * env * seg;
+            float h = b.shape.x * 0.58 * S * env * seg;
+            lp = f * S * (0.45 - u * 0.90) + sd * (w * cos(th)) + up * (zHov + h * sin(th));
+            n = normalize(sd * cos(th) * 0.7 + up * sin(th));
+            o.uv = float2(u, th);
+            o.ao = 0.45 + 0.55 * saturate(0.5 + 0.5 * sin(th));
+        }
+        else if (vid < OTUBE + 132)   // 22 lateral swimming lobes (11 pairs) undulating in a metachronal wave
+        {
+            uint k = vid - OTUBE;
+            uint lb = k / 6, corner = k % 6;
+            uint pairIdx = lb / 2;
+            if (pairIdx >= (uint)b.shape.y || pairIdx >= 11) return degenerate(iid);
+            float sgn = (lb % 2) == 0 ? 1 : -1;
+            float u0 = 0.14 + pairIdx * 0.066, u1 = u0 + 0.078;
+            float env = sin(3.14159 * (pairIdx + 1) / 12.0);
+            float span = (0.11 + 0.11 * env) * S;
+            float dz = 0.028 * S * sin(ph * 4.0 - pairIdx * 0.85);
+            float yr = b.shape.x * S * 0.78 * pow(saturate(sin(3.14159 * u0)), 0.5);
+            float3 p00 = f * S * (0.45 - u0 * 0.90) + sd * (sgn * yr) + up * (zHov - 0.01 * S);
+            float3 p10 = f * S * (0.45 - u1 * 0.90) + sd * (sgn * yr * 0.95) + up * (zHov - 0.01 * S);
+            float3 p11 = f * S * (0.45 - (u1 + 0.02) * 0.90) + sd * (sgn * (yr + span * 0.9)) + up * (zHov - 0.025 * S + dz);
+            float3 p01 = f * S * (0.45 - (u0 + 0.01) * 0.90) + sd * (sgn * (yr + span)) + up * (zHov - 0.025 * S + dz);
+            lp = quadCorner(corner, p00, p10, p11, p01);
+            n = up;
+            o.uv = float2(u0, lb);
+            o.part = 1;
+        }
+        else if (vid < OTUBE + 156)   // upturned V-tail fan (4 blades)
+        {
+            uint k = vid - OTUBE - 132;
+            uint bl = k / 6, corner = k % 6;
+            float sgn = (bl % 2) == 0 ? 1 : -1;
+            float ang = (bl < 2 ? 0.38 : 0.78);
+            float rl = (bl < 2 ? 0.20 : 0.17) * S;
+            float3 root = f * (-0.43 * S) + up * zHov;
+            float3 p1 = root + f * (-rl * cos(ang)) + sd * (sgn * rl * sin(ang)) + up * (0.09 * S);
+            float3 p2 = root + f * (-rl * 0.85 * cos(ang + 0.28)) + sd * (sgn * rl * 0.85 * sin(ang + 0.28)) + up * (0.06 * S);
+            float3 p3 = root + f * (-rl * 0.35 * cos(ang + 0.14)) + sd * (sgn * rl * 0.35 * sin(ang + 0.14)) + up * (0.03 * S);
+            lp = quadCorner(corner, root, p1, p2, p3);
+            n = up;
+            o.uv = float2(1, bl);
+            o.part = 1;
+        }
+        else if (vid < OTUBE + 204)   // flexible curving frontal grasping proboscis (6 segs) + twin claw tips (2 quads)
+        {
+            uint k = vid - OTUBE - 156;
+            uint sg = k / 6, corner = k % 6;
+            float reach = 0.26 * S * b.shape.z;
+            float swp = 0.04 * S * sin(ph * 2.2);
+            if (sg < 6)
+            {
+                float s = (sg + cu[corner]) / 6.0;
+                float side = cr[corner] ? 1 : -1;
+                float3 p0 = f * (0.43 * S + reach * s) + sd * (swp * s + 0.025 * S * sin(s * 3.2)) +
+                            up * (zHov - 0.01 * S - 0.09 * S * pow(s, 1.5) + 0.04 * S * sin(s * 2.8));
+                float s2 = s + 0.05;
+                float3 p1 = f * (0.43 * S + reach * s2) + sd * (swp * s2 + 0.025 * S * sin(s2 * 3.2)) +
+                            up * (zHov - 0.01 * S - 0.09 * S * pow(s2, 1.5) + 0.04 * S * sin(s2 * 2.8));
+                float3 rs = ribbonSide(b.pos.xyz + p0, normalize(p1 - p0 + 1e-6));
+                lp = p0 + rs * max(S * 0.016 * (1 - 0.45 * s), length(b.pos.xyz + p0) * 0.0007) * side;
+                n = normalize(-normalize(b.pos.xyz + p0) + rs * side);
+                o.uv = float2(s, 0);
+                o.part = 0;
+            }
+            else   // twin tiny grasping pincer jaws at tip of proboscis
+            {
+                float sgn = sg == 6 ? 1 : -1;
+                float3 tip = f * (0.43 * S + reach) + sd * (swp + 0.025 * S * sin(3.2)) + up * (zHov - 0.10 * S + 0.04 * S * sin(2.8));
+                float3 c0 = tip;
+                float3 c1 = tip + f * (0.04 * S) + sd * (sgn * 0.025 * S);
+                float3 c2 = tip + f * (0.05 * S) + sd * (sgn * 0.008 * S) - up * (0.01 * S);
+                float3 c3 = tip + f * (0.015 * S) - up * (0.01 * S);
+                lp = quadCorner(corner, c0, c1, c2, c3);
+                n = up;
+                o.uv = float2(1, 0);
+                o.part = 1;
+            }
+        }
+        else if (vid < OTUBE + 264)   // 5 iconic stalked dark eyes across the head (12 verts each = 2 crossed quads)
+        {
+            uint k = vid - OTUBE - 204;
+            uint eye = k / 12, q2 = (k % 12) / 6, corner = k % 6;
+            static const float ex[5] = { 0.37, 0.40, 0.41, 0.40, 0.37 };
+            static const float ey[5] = { -0.06, -0.03, 0.0, 0.03, 0.06 };
+            static const float ez[5] = { 0.055, 0.064, 0.068, 0.064, 0.055 };
+            float3 ec = f * (ex[eye] * S) + sd * (ey[eye] * S) + up * (zHov + ez[eye] * S);
+            float er = 0.014 * S;
+            float3 ax = q2 == 0 ? f : sd;
+            lp = ec + ax * ((cu[corner] ? 1 : -1) * er) + up * ((cr[corner] ? 1 : -1) * er);
+            n = up;
+            o.uv = float2(0, 0);
+            o.part = 3;   // glossy black eye marker
+        }
+        else return degenerate(iid);
     }
     float3 wr = b.pos.xyz + lp;
     o.wpos = wr;
@@ -1705,7 +2441,8 @@ LifeOut VSBeing(uint vid : SV_VertexID, uint iid : SV_InstanceID)
     o.pos = clipOf(wr);
     return o;
 }
-
+)"
+R"(
 float4 PSBeing(LifeOut i) : SV_Target
 {
     // drawn into the game's own depth buffer with the hardware depth test (no depth reads here)
@@ -1733,8 +2470,61 @@ float4 PSBeing(LifeOut i) : SV_Target
         float dots = step(0.8, hash2(floor(float2(i.uv.x * 14, i.uv.y * 4)) + b.colB.w * 13));
         albedo = lerp(b.colA.rgb, b.colB.rgb, dots * 0.8) * lerp(1.15, 0.85, frac(i.uv.y));
     }
+    else if (kind == 4)   // Hallucigenia: segmented worm trunk + bright ivory/gold dorsal spines (subtle tip glow)
+    {
+        if (i.part == 1)
+        {
+            albedo = lerp(b.colB.rgb * 0.85, saturate(b.colB.rgb * 1.2 + 0.08), i.uv.x);
+            glow = b.colB.rgb * smoothstep(0.6, 1.0, i.uv.x) * night * 0.55;
+        }
+        else if (i.part == 2)
+            albedo = lerp(b.colA.rgb, b.colB.rgb, 0.35);
+        else
+        {
+            float ring = smoothstep(-0.2, 0.5, sin(i.uv.x * 52.0));
+            albedo = lerp(b.colA.rgb, lerp(b.colA.rgb, b.colB.rgb, 0.55), ring * 0.65);
+        }
+    }
+    else if (kind == 5)   // Wiwaxia: imbricated overlapping sclerite scales + thin-film diffraction iridescence!
+    {
+        float ndv = saturate(dot(N, V));
+        float3 irid = 0.5 + 0.5 * cos(6.28318 * ((1 - ndv) * 1.9 + b.colB.w + float3(0, 0.33, 0.67)));
+        if (i.part == 1)
+        {
+            albedo = lerp(b.colB.rgb, lerp(b.colB.rgb, irid, 0.45), i.uv.x);
+            glow = b.colB.rgb * smoothstep(0.7, 1.0, i.uv.x) * night * 0.35;
+        }
+        else
+        {
+            // overlapping diamond/leaf sclerite tile pattern
+            float2 sg = float2(i.uv.x * 16.0, i.uv.y / 6.28318 * 14.0);
+            float2 sc = floor(sg);
+            float stag = frac(sc.y * 0.5) > 0.25 ? 0.5 : 0.0;
+            float2 sf = frac(sg + float2(stag, 0)) - 0.5;
+            float tile = smoothstep(0.48, 0.18, length(sf * float2(1.0, 1.25)));
+            albedo = lerp(b.colA.rgb * 0.55, lerp(b.colA.rgb, b.colB.rgb, 0.35), tile);
+            albedo = lerp(albedo, irid * 0.85 + albedo * 0.35, pow(1 - ndv, 1.5) * 0.55);
+        }
+    }
+    else if (kind == 6)   // Opabinia: segmented amber/teal trunk + contrasting swimming lobes + 5 glossy dark eyes
+    {
+        if (i.part == 3) albedo = float3(0.02, 0.03, 0.04);
+        else if (i.part == 1)
+        {
+            albedo = b.colB.rgb;
+            glow = b.colB.rgb * night * 0.25;
+        }
+        else
+        {
+            float seg = smoothstep(-0.25, 0.45, sin(i.uv.x * 13.0 * 6.28318));
+            albedo = lerp(b.colA.rgb * 0.55, lerp(b.colA.rgb, b.colB.rgb, 0.35), seg);
+        }
+    }
     else if (i.part == 1)
-        albedo = b.colB.rgb;   // feeding tentacles
+    {
+        albedo = b.colB.rgb;   // sea cucumber feeding tentacles (faint glow at depth)
+        glow = b.colB.rgb * smoothstep(0.5, 1.0, i.uv.x) * night * 0.45;
+    }
     else
     {
         // body: uv.x 0..1 along it, uv.y the angle around it (radians; underside where sin < 0)
@@ -1779,13 +2569,16 @@ float4 PSBeing(LifeOut i) : SV_Target
     float depthBelow = max(inscDepth.w - i.wpos.z, 0);
     float3 down = exp(-kdStr.xyz * depthBelow);
     float3 col = litBy(N, i.wpos, albedo * i.ao) * lifeParams.w + glow;
-    // a wet sheen, and daylight shining through thin tentacles from behind
+    // a wet sheen (sunlight + diver's headlamp specular so deep benthic critters glisten when lit!)
     float3 r = reflect(-V, N);
-    col += surfGlint.xyz * down * (pow(saturate(dot(r, sunDay.xyz)), 40) * sunDay.w * 0.5 +
-                                   pow(1 - saturate(dot(N, V)), 4) * 0.08) * i.ao;
+    float3 lamp = lampLight(N, i.wpos);
+    float sheen = kind == 5 ? 0.65 : 0.35;
+    col += (surfGlint.xyz * down * (pow(saturate(dot(r, sunDay.xyz)), 40) * sunDay.w * 0.5 +
+                                    pow(1 - saturate(dot(N, V)), 4) * 0.08) +
+            lamp * pow(1 - saturate(dot(N, V)), 2.5) * sheen) * i.ao;
     if (i.part == 1)
         col += b.colB.rgb * surfGlint.xyz * down * pow(saturate(dot(-V, sunDay.xyz)), 3) * sunDay.w * 0.35;
-    return float4(max(fogged(col, i.wpos) + shaftsTo(i.wpos, i.pos.xy), 0), 1);
+    return float4(max(fogged(col, i.wpos) + shaftsTo(i.wpos, i.pos.xy) + lampPlumeTo(i.wpos, i.pos.xy), 0), 1);
 }
 )"
 R"(
@@ -1903,6 +2696,25 @@ void beingCapsule(Being b, out float3 a, out float3 t, out float r)
     if (kind == 0) { t = a + up * S * (0.3 + 0.7 * e); r = S * (0.2 + 0.25 * e); }
     else if (kind == 1) { t = a + up * S * (0.3 + 0.7 * e); r = S * 0.12; }
     else if (kind == 2) { t = a + up * S * 0.05; r = S * 0.75; }
+    else if (kind == 4)   // Hallucigenia: raised horizontal trunk + spines
+    {
+        a = b.pos.xyz + up * (S * 0.26) - f * (S * 0.45);
+        t = b.pos.xyz + up * (S * 0.26) + f * (S * 0.45);
+        r = S * 0.14;
+    }
+    else if (kind == 5)   // Wiwaxia: domed oval body
+    {
+        float rc = b.shape.x * S;
+        a = b.pos.xyz + up * (rc * 0.65) - f * (S * 0.35);
+        t = b.pos.xyz + up * (rc * 0.65) + f * (S * 0.35);
+        r = rc * 1.1;
+    }
+    else if (kind == 6)   // Opabinia: hovering segmented swimmer
+    {
+        a = b.pos.xyz + up * (S * 0.14) - f * (S * 0.45);
+        t = b.pos.xyz + up * (S * 0.14) + f * (S * 0.45);
+        r = S * 0.15;
+    }
     else
     {
         float rc = b.shape.x * S;
@@ -2516,12 +3328,9 @@ void drawFish(GCL* cl, ID3D12Resource* depth, D3D12_CPU_DESCRIPTOR_HANDLE rtv, c
     auto* being = reinterpret_cast<Benthos::Instance*>(g_gpu.beingMapped) + static_cast<size_t>(ring) * Benthos::kMax;
     Fauna::setVisibility(hide);
     const int fishCount = Fauna::config().enabled ? Fauna::update(cam.pos, surfaceZ, fwd, dt, v.fauna, fish, Fauna::kMaxFish) : 0;
-    // jellies keep to open water: a quarter of them where the seabed is 4 m deep or less, all from 20 m (waves wash
-    // them ashore; user, 2026-12-04)
+    // Jellies require deeper water (default >= 8 m; pelagic giants >= 18 m; 0 in shallow pools like Porrima II).
     const float seabedDepth = Benthos::floorDepth();
-    const float open = seabedDepth < 0.0f ? 1.0f : std::clamp((seabedDepth - 4.0f) / 16.0f, 0.0f, 1.0f);
-    const float jellyLife = life * (0.25f + 0.75f * open * open * (3.0f - 2.0f * open));
-    const int jellyCount = Drifters::update(cam.pos, surfaceZ, hide, dt, jellyLife, jelly, Drifters::kMax);
+    const int jellyCount = Drifters::update(cam.pos, surfaceZ, seabedDepth, hide, dt, life, jelly, Drifters::kMax);
     const int beingCount = Benthos::update(cam.pos, surfaceZ, dt, life, hide, being, Benthos::kMax);
 
     const std::uint32_t tag = (frame & 0xFFFFFF) ? (frame & 0xFFFFFF) : 1;
@@ -2542,28 +3351,23 @@ void drawFish(GCL* cl, ID3D12Resource* depth, D3D12_CPU_DESCRIPTOR_HANDLE rtv, c
                                   static_cast<double>(row[2]) * cam.pos[2] + row[3]);
     };
     const float k0 = offset(cam.r0), k1 = offset(cam.r1), k3 = offset(cam.r3);
-    const float extra[12] = { Fauna::config().brightness, Fauna::config().shimmer, static_cast<float>(tag),
+    const float extra[11] = { Fauna::config().brightness, Fauna::config().shimmer, static_cast<float>(tag),
                               Benthos::config().shadows,
-                              k0, k1, k3, v.helmetLight ? g_cfg.lamp : 0.0f,
                               Drifters::config().glow, Benthos::config().glow, Drifters::config().brightness,
-                              Benthos::config().brightness };
+                              Benthos::config().brightness,
+                              k0, k1, k3 };
     std::memcpy(constants + kNumConstants, extra, sizeof(extra));
-    // the helmet light, from the diver's head (third person: the character, not the camera)
-    float* lampOut = constants + kNumConstants + 12;
-    for (int c = 0; c < 3; ++c) lampOut[c] = v.playerOk ? v.player[c] - cam.pos[c] + (c == 2 ? 1.6f : 0.0f) : 0.0f;
-    if (v.playerOk && lampOut[0] * lampOut[0] + lampOut[1] * lampOut[1] + lampOut[2] * lampOut[2] > 100.0f) {
-        lampOut[0] = lampOut[1] = lampOut[2] = 0.0f;   // implausibly far (camera elsewhere): from the camera
-    }
     static ULONGLONG lastLog = 0;
     if (GetTickCount64() - lastLog > 10000) {
         lastLog = GetTickCount64();
-        int kinds[4];
+        int kinds[Benthos::kKinds];
         Benthos::kindCounts(kinds);
-        char line[240];
+        char line[320];
         std::snprintf(line, sizeof(line),
-                      "[fauna] %d fish, %d jellies, %d seabed beings (polyps %d, sea pens %d, starfish %d, sea "
-                      "cucumbers %d; life %.2f, hide %.0f m)",
-                      fishCount, jellyCount, beingCount, kinds[0], kinds[1], kinds[2], kinds[3], life, hide);
+                      "[fauna] %d fish, %d jellies, %d seabed (polyps %d, pens %d, stars %d, cucs %d, hall %d, wiw %d, "
+                      "opa %d; life %.2f, hide %.0f m)",
+                      fishCount, jellyCount, beingCount, kinds[0], kinds[1], kinds[2], kinds[3], kinds[4], kinds[5],
+                      kinds[6], life, hide);
         g_logger->info(line);
         char placed[320];
         Benthos::placementReport(surfaceZ, placed, sizeof(placed));
@@ -2801,13 +3605,21 @@ void drawWater(void* ctx, void* res)
     const float size = 0.7f + 1.3f * wind;
     const float speed = g_cfg.waveSpeed * (0.6f + 1.6f * wind);
     const float steep = g_cfg.waveChop * (0.6f + 1.4f * wind);
+    // The helmet light / headlamp origin (camera-relative: diver's head in 3rd person, near eye in 1st person).
+    float lampPos[3] = { 0.0f, 0.0f, 0.0f };
+    if (v.playerOk) {
+        for (int c = 0; c < 3; ++c) lampPos[c] = v.player[c] - cam.pos[c] + (c == 2 ? 1.6f : 0.0f);
+        if (lampPos[0] * lampPos[0] + lampPos[1] * lampPos[1] + lampPos[2] * lampPos[2] > 100.0f) {
+            lampPos[0] = lampPos[1] = lampPos[2] = 0.0f;   // implausibly far (camera elsewhere): from the camera
+        }
+    }
     const float constants[kNumConstants] = {
         v.kd[0] * ds, v.kd[1] * ds, v.kd[2] * ds, nearPlane,
         v.kd[0], v.kd[1], v.kd[2], (std::min)(1.0f, v.strength),
         v.inscatter[0] * gain, v.inscatter[1] * gain, v.inscatter[2] * gain, (std::max)(0.0f, v.cameraDepth),
         v.toSun[0], v.toSun[1], v.toSun[2], v.daylight,
         0.55f * sky, 0.78f * sky, 1.0f * sky, g_cfg.glint * v.surfaceGain,
-        cam.r0[0], cam.r0[1], cam.r0[2], cam.r0[3],
+        cam.r0[0], cam.r0[1], cam.r0[2], v.helmetLight ? g_cfg.lampBeam : 0.0f,
         cam.r1[0], cam.r1[1], cam.r1[2], cam.r1[3],
         cam.r3[0], cam.r3[1], cam.r3[2], cam.r3[3],
         g_cfg.maxDistance, seconds, g_cfg.shafts, g_cfg.shaftScale,
@@ -2815,6 +3627,7 @@ void drawWater(void* ctx, void* res)
         static_cast<float>(sd.Height),
         g_cfg.surfaceBlend, cam.ok ? 1.0f + (std::max)(0.0f, g_cfg.shaftShadows) : 0.0f, steep, speed,
         1.0f / (g_cfg.waveSize * size), v.windDir[0], v.windDir[1], refract ? g_cfg.refraction : 0.0f,
+        lampPos[0], lampPos[1], lampPos[2], v.helmetLight ? g_cfg.lamp : 0.0f,
     };
     const D3D12_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(sd.Width), static_cast<float>(sd.Height), 0.0f, 1.0f };
     const D3D12_RECT sc{ 0, 0, static_cast<LONG>(sd.Width), static_cast<LONG>(sd.Height) };

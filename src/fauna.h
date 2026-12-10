@@ -8,6 +8,17 @@
 
 namespace Fauna
 {
+// Evolutionary body plans (each endemic species has one; packed into floor(colBelly[3]) for the shader):
+enum Plan : int
+{
+    kTeleost = 0,       // refined modern schooling fish (pectorals, anal, forked/lunate tail)
+    kPlacoderm = 1,     // Devonian/Mesozoic armored "plaque" fish (rigid head shield, sutures, pectoral spines, heterocercal tail)
+    kAnomalocaris = 2,  // Burgess Shale radiodont (metachronal lateral flaps, stalked eyes, frontal appendages, tail fan)
+    kPikaia = 3,        // Burgess Shale ribbon-fin swimmer (translucent undulating fin-fold, myomere chevrons, antennae)
+    kMarella = 4,       // Burgess Shale spined arthropod (arched segmented shield, swept cephalic spines, split telson)
+    kPlans = 5,
+};
+
 struct Config
 {
     bool enabled{ true };

@@ -372,10 +372,87 @@ depth estimate and ground fits ignore points within 2.5 m sideways and -1..+3 m 
    beings get a white spot light from the diver's head (player feet + 1.6 m) along the view: cone ~20..39 deg plus
    spill, 1/(1 + 0.035 d^2), exp(-c d) on the way out. [Shader] lamp (0 off). Constants: lamp strength in
    camOffset.w, position float3 after lifeParams (63 constants + 1 table = the 64-DWORD root signature limit).
-3. Shafts cut by structures above the water (CONFIRMED 2026-12-05: "it works"): screen-space. Every 4th of the 16 shaft
-   march steps, from the point where that step's sun ray enters the water, step 1.5/4/10/24 m (jittered) along the
-   sun in air (refracted direction backed out: xy * 1.333) and project into the depth buffer; blocked when the scene
-   there is in front of the test point by 0.1 .. 2 + 0.6 * len m and that scene point lies above the surface (so the
-   seabed in front never counts). Blocked steps lose their beams and go a little darker than open water. Same test
-   in the creatures' shaftsTo. Off screen nothing is known (light passes). [Shader] shaft_shadows (0 off), packed as
-   misc2.y = 1 + strength (0 still = no camera): the water constants are full.
+3. Shafts cut by structures above the water (CONFIRMED 2026-12-05: "it works"; stabilized 2026-12-06, untested):
+   screen-space. Sampled denser near the eye (steps 0, 1, 2, 4, 7, 11 of 16) with decorrelated golden-ratio jitter;
+   from the point where that step's sun ray enters the water, 5 overlapping geometric bands (0.58..24.5 m, no dead
+   zones, early-skipped once blocked) step along the sun in air (refracted direction backed out: xy * 1.333) and
+   project into the depth buffer. Smooth fades on wave-crest height (h0 + 0.25..0.85 m so animated water waves never
+   cast phantom shadows), tighter depth thickness (1.0 + 0.30 * len, faded at both edges), and viewport borders
+   (ndc 0.82..1.0) eliminate popping and foreground false-shadow snaps. Same test in the creatures' shaftsTo.
+   Off screen nothing is known (light passes). [Shader] shaft_shadows (0 off), packed as misc2.y = 1 + strength.
+
+### Aquatic Rebreather headgear (built 2026-12-06, untested in game)
+- Wearable futuristic closed-circuit breather mask covering eyes, nose, and mouth with twin compact cheek-mounted
+  brushed-titanium O2 recycling micro-tanks, corrugated recirculation hoses, tinted panoramic visor (`GlassHelmets01.mat`),
+  subtle cyan/teal status accents (`GlowBright01Teal.mat`), and slim over/under-ear straps hugging the head.
+- Blender source & exporter: `tools/build_breather_blender.py` (Blender 5.2 -> `build/breather/PD_Breather.blend` +
+  Male/Female/GO arrays fitted to vanilla `MaleHead`/`FemaleHead` in `C_Head` apparel space) ->
+  `tools/export_breather_nif.py` (PyNifly + `rebuild_meshlets` -> 5-shape `C_Head`-skinned `PD_Breather_M.nif`,
+  `PD_Breather_F.nif`, and dynamic-Havok `PD_Breather_GO.nif` + 15 `.mesh` files using vanilla Starfield CDB materials).
+- `PlayerDiving.esm` (`tools/build_plugin.py`, append-only local IDs): `PD_BreatherKeyword` (`0x807`),
+  `PD_Breather_AA` (`0x808`, Face/Mask slot `0x20000`, morph refs stripped), `PD_Breather` (`0x809`, "Aquatic Rebreather",
+  450 cr, 0.4 kg), `PD_HelmetAir` (`0x806`) updated to OR spacesuit helmet (`0x23C7C1`) with `PD_BreatherKeyword`,
+  `PD_co_Breather` (`0x80A`, Industrial Workbench: 3 Polymer `00077826`, 2 Zero Wire `0024576E`, 2 Argon `000057EA`),
+  plus 9 major general/outfitter/Trade Authority vendor `LVLI` overrides (Outland, Jemison Mercantile, UC Distribution,
+  Trade Authority, Sieghart's Outfitters, Newill's Goods, Shepherd's General Store, Paradiso General Goods, Radiant General).
+- `tools/mod.py` updated to deploy/retire the 3 NIFs and 15 `.mesh` files alongside `PlayerDiving.esm`.
+
+### Fauna overhaul: deeper-water jellies, organic tentacles, Placoderm & Burgess Shale clades (built 2026-12-08, confirmed in game)
+- **Jellies (`drifters.*`, `VSJelly`/`PSJelly`)**:
+  - Depth gate (`[Jellies] min_depth`, default `8.0` m): 0 jellies in shallow pools (waits up to 1.5 s on fresh dive
+    for floor samples before spawning so shallow pools like Porrima II's never burst-spawn); ramps smoothly to full
+    count at `min_depth + 16 m`; pelagic giants (`kPhantom`, `kBag`, `kCrown`, `kSiphonophore`) require `min_depth + 10 m`
+    and size/altitude stay clear of the floor; excess jellies in shallow water fade out smoothly.
+  - Smoother bells (`10x24`, siphonophore `5x12`) and tentacles (`JT_M = 20`, `kJellyVerts = 4320`), multi-harmonic
+    trailing waves, and across-ribbon coordinate (`o.ao` = `-1..+1`) in `PSJelly` for Gaussian-soft cylindrical
+    filaments, ruffled translucent oral curtains (Phantom & Cauliflower), and beaded zooid strands (Siphonophore),
+    plus coherent marine bell+glow palettes.
+- **Swimmers (`fauna.*`, `VS`/`PS`, `kFishVerts = 768`)**:
+  - 5 evolutionary clades packed into `floor(colBelly.w)` (`0` refined Teleost with pectorals/anal/lunate tail, `1`
+    armored Placoderm plaque fish with rigid horseshoe head shield, polygonal bony sutures, pectoral spines, and
+    heterocercal tail, `2` Cambrian *Anomalocaris* with 9 pairs of metachronal lateral flaps, stalked eyes, curved
+    frontal appendages, and trilobed tail fan, `3` Cambrian *Pikaia* ribbon-fin with continuous undulating fin-fold,
+    chevron myomeres, and antennae, `4` Cambrian *Marella* spined arthropod with swept cephalic spines and split telson).
+  - Per-planet evolutionary bias (from `worldSeed`) + coherent natural palettes per clade.
+- **Benthos (`benthos.*`, `VSBeing`/`PSBeing`/`beingCapsule`, `kBeingVerts = 1056`)**:
+  - Added 3 Burgess Shale benthic crawler kinds (`kHallucigenia = 4`, `kWiwaxia = 5` with thin-film diffraction
+    iridescence and saber dorsal blades, `kOpabinia = 6` with 5 eyes, 11 lateral lobe pairs, and frontal grasping
+    proboscis) plus upgraded ridged deep-sea cucumbers, richer headlamp-reactive per-planet palettes across all 7
+    kinds, and matching seabed shadow capsules.
+
+### Lamp detection fix, volumetric beam plume, and jelly surface/evasion polish (built 2026-12-08, confirmed in game)
+- **Authoritative lamp detection (`underwater_fx.cpp`)**: switched `helmetLightOn()` to read Starfield's global
+  headlamp toggle `bool` (Address Library ID `897022`, `0x145ED40C7`), with `bHelmetLightIsOn` (ID `889180`) as
+  fallback. Previously `GetGraphVariableBool("bHelmetLightIsOn")` returned `false` whenever the player wore the
+  Aquatic Rebreather / hidden helmet / no spacesuit helmet, leaving deep-water creatures unlit even with the lamp on.
+- **Stronger deep-water lamp reveal & volumetric beam plume (`render_fx.cpp`, `render_fx.h`, `plugin.cpp`)**:
+  - Moved `float4 lampBeam` (`xyz` camera-relative lamp position, `w` creature lamp strength) into the shared water
+    cbuffer (`kNumConstants = 52`, `kFishConstants = 63` with `float3 camOffset` -> 64 DWORDs exact with descriptor
+    table) and packed `[Shader] lamp_beam` (default `1.0`) into unused `row0.w`.
+  - Tuned `lampLight()` (wider spill cone, stronger peak `4.8`, gentler outbound water absorption `0.72 * c`) so deep
+    fish, jellies, and Burgess Shale benthic critters vividly show their true colours inside the lamp cone.
+  - Added a render-cheap 8-step jittered volumetric scatter plume in `kShader::PS` (0 cost when lamp is off, occluded
+    by scene depth and water surface, 1st-person parallax offset so the beam projects with 3D perspective, drifting
+    suspended-mote noise, water-turbidity-aware scatter tint), matched by a 4-step `lampPlumeTo()` on creatures.
+- **Jelly surface clearance & slow evasion (`drifters.cpp`, `render_fx.cpp`)**:
+  - Jellies near the surface ceiling relax thrust and settle back down without flipping upside down; `tentacleAt()`
+    blends trailing direction smoothly toward gravity `(0, 0, -1)`; `VSJelly` hard-clamps `wr.z <= inscDepth.w - 0.08`
+    so no bell or tentacle vertex can ever poke above the water surface.
+  - Added calm diver awareness (`sp.radius * 3.0 + 5.5` m): jellies gently increase pulse rate and lean/drift slowly
+    away from an approaching diver while staying upright and majestic.
+
+### Aquatic Rebreather: Airborne resistance & pressurized non-O2 breathing (built 2026-12-08, confirmed in game 2026-12-09: Porrima III & Mars)
+- `tools/build_plugin.py` (`PlayerDiving.esm`, append-only local IDs preserving `0x800..0x80A`):
+  - `0x80B` `PD_BreatherEnvModKW` (`KYWD`): marker keyword stamped by `PD_Breather_ENV`.
+  - `0x80C` `PD_Breather_ENV` (`OMOD`, cloned from `mod_Clothes_ENV_Hasmat_01`): adds `PD_BreatherEnvModKW` +
+    `+40 ENV_Resist_Airborne` (`0` Thermal / Corrosive / Radiation), attached to `PD_Breather`'s `OBTS` so newly
+    crafted or store-bought breathers show **Airborne 40** on the inventory card.
+  - `PD_HelmetAir` (`0x806`, `SPEL`): added a second effect (`EnvironmentalConditioning_AirboneResist` `0x001CC00A`,
+    mag `40`, `MUID = 2`) gated on `WornHasKeyword(PD_BreatherKeyword) == 1 AND WornHasKeyword(PD_BreatherEnvModKW) == 0`,
+    so existing breathers crafted before this update also receive `+40` Airborne resistance without ever double-stacking.
+  - `0x80D` `PD_CND_BreatherAtmo` (`CNDF`): `WornHasKeyword(PD_BreatherKeyword) == 1` AND
+    `PlanetAtmosphereType00None == 0` (not vacuum) AND `PlanetAtmosphereToxicity00Corrosive == 0` (not corrosive).
+  - Overrides `ENV_CND_CanBreathe_Completely` (`001BBAB4`, appends `OR PD_CND_BreatherAtmo == 1`) and
+    `ENV_CND_BaseO2_Reduce` (`0023C7B6`, appends `AND PD_CND_BreatherAtmo == 0`): enables breathing in temperate
+    pressurized non-O2 atmospheres (`CO2`, `N2`, `H2`, `M`) and removes the `Low O2` stamina penalty while wearing
+    the rebreather, while vacuum, corrosive atmospheres, extreme heat/cold, and solar radiation still require a spacesuit.

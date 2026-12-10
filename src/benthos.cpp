@@ -93,52 +93,144 @@ int g_floorNext = 0;
 ULONGLONG g_lastFloorSample = 0;
 
 // Species `index` of the planet's seabed animals of `kind`: always the same (life_common.h "endemic species").
+// Coherent, rich biological palettes designed to pop under the diver's helmet lamp at any depth.
 Species makeSpecies(int kind, int index)
 {
     Life::Rng r = Life::speciesRng(Life::kSeabedGroup + static_cast<std::uint32_t>(kind), index);
     Species s;
     s.kind = kind;
-    const float hue = r.next();
+    struct Pair { float hA, sA, vA, hB, sB, vB; };
     switch (kind) {
-    case Benthos::kPolyp:   // anemone-like: a column with a crown of tentacles
-        s.size = r.logRange(0.05f, 0.3f);
-        s.thickness = r.range(0.18f, 0.5f);
-        s.count = std::floor(r.range(8.0f, 24.99f));
-        s.length = r.range(0.6f, 1.6f);
-        Life::hsv(hue, r.range(0.3f, 0.6f), r.range(0.25f, 0.55f), s.colA);
-        Life::hsv(r.next() < 0.5f ? hue + 0.5f : r.next(), r.range(0.6f, 1.0f), r.range(0.5f, 0.95f), s.colB);
-        s.glow = r.range(0.2f, 1.0f);
+    case Benthos::kPolyp: {   // anemone-like: rich coral / abyssal pairings
+        static const Pair kP[] = {
+            { 0.96f, 0.62f, 0.45f, 0.48f, 0.85f, 0.92f },   // burgundy column + mint tips
+            { 0.76f, 0.58f, 0.42f, 0.05f, 0.88f, 0.94f },   // royal violet + bright coral
+            { 0.58f, 0.55f, 0.44f, 0.12f, 0.90f, 0.96f },   // deep cobalt + saffron gold
+            { 0.42f, 0.52f, 0.38f, 0.91f, 0.82f, 0.92f },   // kelp-emerald + rose-magenta
+            { 0.07f, 0.60f, 0.46f, 0.52f, 0.88f, 0.95f },   // rust-ochre + glowing cyan
+        };
+        const Pair& p = kP[static_cast<int>(r.next() * 5.0f) % 5];
+        s.size = r.logRange(0.06f, 0.30f);
+        s.thickness = r.range(0.18f, 0.48f);
+        s.count = std::floor(r.range(10.0f, 24.99f));
+        s.length = r.range(0.65f, 1.55f);
+        Life::hsv(p.hA + r.range(-0.04f, 0.04f), p.sA, p.vA + r.range(-0.08f, 0.12f), s.colA);
+        Life::hsv(p.hB + r.range(-0.04f, 0.04f), p.sB, p.vB, s.colB);
+        s.glow = r.range(0.3f, 1.0f);
         break;
-    case Benthos::kSeaPen:  // a tall stalk with paired feathery branches
-        s.size = r.logRange(0.15f, 0.55f);
+    }
+    case Benthos::kSeaPen: {  // tall stalk with paired luminous plumes
+        static const Pair kP[] = {
+            { 0.04f, 0.35f, 0.78f, 0.02f, 0.85f, 0.96f },   // coral-vermilion
+            { 0.78f, 0.32f, 0.72f, 0.84f, 0.82f, 0.95f },   // amethyst-orchid
+            { 0.12f, 0.30f, 0.82f, 0.10f, 0.88f, 0.96f },   // warm sea-gold
+            { 0.52f, 0.25f, 0.80f, 0.50f, 0.85f, 0.96f },   // bioluminescent ice-cyan
+        };
+        const Pair& p = kP[static_cast<int>(r.next() * 4.0f) % 4];
+        s.size = r.logRange(0.16f, 0.55f);
         s.thickness = r.range(0.05f, 0.09f);
         s.count = std::floor(r.range(10.0f, 24.99f));
-        s.length = r.range(0.18f, 0.4f);
-        Life::hsv(hue, r.range(0.15f, 0.4f), r.range(0.55f, 0.85f), s.colA);
-        Life::hsv(hue + r.range(-0.15f, 0.15f), r.range(0.6f, 1.0f), r.range(0.6f, 0.95f), s.colB);
-        s.glow = r.range(0.4f, 1.0f);
+        s.length = r.range(0.18f, 0.40f);
+        Life::hsv(p.hA + r.range(-0.04f, 0.04f), p.sA, p.vA, s.colA);
+        Life::hsv(p.hB + r.range(-0.04f, 0.04f), p.sB, p.vB, s.colB);
+        s.glow = r.range(0.45f, 1.0f);
         break;
-    case Benthos::kStarfish:  // five arms mostly, sometimes more: brilliant colours, dotted
-        s.size = r.logRange(0.05f, 0.25f);
+    }
+    case Benthos::kStarfish: {  // vivid reef & abyssal sea stars
+        static const Pair kP[] = {
+            { 0.02f, 0.88f, 0.82f, 0.12f, 0.35f, 0.96f },   // scarlet + warm cream dots
+            { 0.60f, 0.85f, 0.76f, 0.13f, 0.78f, 0.96f },   // Linckia cobalt + gold
+            { 0.82f, 0.80f, 0.72f, 0.95f, 0.65f, 0.95f },   // magenta-violet + rose
+            { 0.09f, 0.86f, 0.86f, 0.02f, 0.85f, 0.55f },   // saffron-orange + crimson
+            { 0.48f, 0.78f, 0.72f, 0.04f, 0.85f, 0.92f },   // turquoise + coral
+        };
+        const Pair& p = kP[static_cast<int>(r.next() * 5.0f) % 5];
+        s.size = r.logRange(0.07f, 0.28f);
         s.thickness = r.range(0.25f, 0.45f);
         s.count = r.next() < 0.6f ? 5.0f : std::floor(r.range(6.0f, 11.99f));
         s.length = r.range(0.2f, 0.8f);
-        Life::hsv(hue, r.range(0.7f, 1.0f), r.range(0.5f, 0.9f), s.colA);
-        Life::hsv(hue + r.range(0.3f, 0.7f), r.range(0.3f, 0.9f), r.range(0.6f, 1.0f), s.colB);
-        s.glow = r.range(0.0f, 0.3f);
+        Life::hsv(p.hA + r.range(-0.03f, 0.03f), p.sA, p.vA, s.colA);
+        Life::hsv(p.hB + r.range(-0.04f, 0.04f), p.sB, p.vB, s.colB);
+        s.glow = r.range(0.0f, 0.35f);
         s.speed = r.range(0.01f, 0.03f);
         break;
-    default:                 // sea-cucumber-like: a warty sausage inching along, sometimes feeding tentacles
-        s.kind = Benthos::kCucumber;
-        s.size = r.logRange(0.15f, 0.5f);
-        s.thickness = r.range(0.15f, 0.3f);
-        s.count = r.next() < 0.5f ? 0.0f : std::floor(r.range(8.0f, 12.99f));
-        s.length = r.range(0.3f, 1.0f);
-        Life::hsv(hue, r.range(0.4f, 0.85f), r.range(0.35f, 0.7f), s.colA);
-        Life::hsv(hue + r.range(-0.1f, 0.1f), r.range(0.2f, 0.6f), r.range(0.6f, 0.95f), s.colB);
-        s.glow = r.range(0.0f, 0.2f);
-        s.speed = r.range(0.005f, 0.02f);
+    }
+    case Benthos::kHallucigenia: {  // Burgess Shale spined lobopodian: bold body + contrasting ivory/gold dorsal spines
+        static const Pair kP[] = {
+            { 0.95f, 0.76f, 0.58f, 0.12f, 0.32f, 0.94f },   // velvet crimson + warm ivory spines
+            { 0.68f, 0.72f, 0.52f, 0.13f, 0.78f, 0.96f },   // deep indigo + golden spines
+            { 0.06f, 0.78f, 0.62f, 0.48f, 0.55f, 0.92f },   // terracotta-rust + pale turquoise spines
+            { 0.44f, 0.68f, 0.46f, 0.09f, 0.75f, 0.94f },   // deep emerald + amber spines
+            { 0.84f, 0.70f, 0.54f, 0.54f, 0.45f, 0.96f },   // plum-magenta + icy pearl spines
+        };
+        const Pair& p = kP[static_cast<int>(r.next() * 5.0f) % 5];
+        s.size = r.logRange(0.18f, 0.44f);
+        s.thickness = r.range(0.06f, 0.09f);
+        s.count = std::floor(r.range(7.0f, 8.99f));         // 7..8 pairs of spines & walking legs
+        s.length = r.range(0.85f, 1.25f);                   // spine height factor
+        Life::hsv(p.hA + r.range(-0.03f, 0.03f), p.sA, p.vA, s.colA);
+        Life::hsv(p.hB + r.range(-0.03f, 0.03f), p.sB, p.vB, s.colB);
+        s.glow = r.range(0.25f, 0.75f);
+        s.speed = r.range(0.02f, 0.045f);
         break;
+    }
+    case Benthos::kWiwaxia: {       // Burgess Shale armored scale-slug: structural diffraction iridescence + saber spines
+        static const Pair kP[] = {
+            { 0.47f, 0.72f, 0.52f, 0.11f, 0.75f, 0.82f },   // peacock-teal scales + bronze-gold blades
+            { 0.76f, 0.68f, 0.50f, 0.06f, 0.76f, 0.84f },   // royal-violet scales + copper blades
+            { 0.58f, 0.74f, 0.46f, 0.46f, 0.68f, 0.86f },   // sapphire scales + emerald-jade blades
+            { 0.96f, 0.68f, 0.48f, 0.13f, 0.72f, 0.88f },   // ruby-obsidian scales + gilded blades
+            { 0.36f, 0.65f, 0.44f, 0.82f, 0.62f, 0.84f },   // beetle-green scales + amethyst blades
+        };
+        const Pair& p = kP[static_cast<int>(r.next() * 5.0f) % 5];
+        s.size = r.logRange(0.14f, 0.34f);
+        s.thickness = r.range(0.26f, 0.36f);                // dome width / length
+        s.count = std::floor(r.range(6.0f, 7.99f));         // 6..7 pairs of curved saber blades
+        s.length = r.range(0.9f, 1.35f);                    // blade sweep length
+        Life::hsv(p.hA + r.range(-0.03f, 0.03f), p.sA, p.vA, s.colA);
+        Life::hsv(p.hB + r.range(-0.03f, 0.03f), p.sB, p.vB, s.colB);
+        s.glow = r.range(0.15f, 0.55f);
+        s.speed = r.range(0.01f, 0.025f);
+        break;
+    }
+    case Benthos::kOpabinia: {      // Burgess Shale five-eyed bottom-skimmer with curved frontal proboscis
+        static const Pair kP[] = {
+            { 0.07f, 0.74f, 0.68f, 0.11f, 0.58f, 0.92f },   // amber-rust trunk + warm cream lobes
+            { 0.96f, 0.72f, 0.64f, 0.09f, 0.65f, 0.94f },   // coral-rose trunk + saffron lobes
+            { 0.51f, 0.68f, 0.54f, 0.46f, 0.42f, 0.90f },   // deep teal trunk + silver-jade lobes
+            { 0.77f, 0.65f, 0.56f, 0.13f, 0.68f, 0.92f },   // plum-violet trunk + gold lobes
+        };
+        const Pair& p = kP[static_cast<int>(r.next() * 4.0f) % 4];
+        s.size = r.logRange(0.18f, 0.42f);
+        s.thickness = r.range(0.10f, 0.14f);
+        s.count = std::floor(r.range(10.0f, 11.99f));       // 10..11 pairs of lateral swimming lobes
+        s.length = r.range(0.85f, 1.25f);                   // proboscis reach
+        Life::hsv(p.hA + r.range(-0.03f, 0.03f), p.sA, p.vA, s.colA);
+        Life::hsv(p.hB + r.range(-0.03f, 0.03f), p.sB, p.vB, s.colB);
+        s.glow = r.range(0.2f, 0.65f);
+        s.speed = r.range(0.035f, 0.075f);
+        break;
+    }
+    default: {   // kCucumber: enriched deep-sea cucumber (Pseudocolochirus / Enypniastes palettes!)
+        static const Pair kP[] = {
+            { 0.77f, 0.78f, 0.56f, 0.12f, 0.88f, 0.96f },   // royal violet + saffron gold papillae
+            { 0.98f, 0.82f, 0.60f, 0.11f, 0.30f, 0.95f },   // deep crimson + cream papillae
+            { 0.50f, 0.76f, 0.54f, 0.13f, 0.85f, 0.96f },   // reef turquoise + gold bands
+            { 0.62f, 0.65f, 0.32f, 0.02f, 0.90f, 0.94f },   // abyssal obsidian-blue + scarlet fringe
+            { 0.38f, 0.72f, 0.48f, 0.09f, 0.86f, 0.95f },   // emerald + warm amber spots
+        };
+        const Pair& p = kP[static_cast<int>(r.next() * 5.0f) % 5];
+        s.kind = Benthos::kCucumber;
+        s.size = r.logRange(0.16f, 0.48f);
+        s.thickness = r.range(0.16f, 0.28f);
+        s.count = r.next() < 0.35f ? 0.0f : std::floor(r.range(8.0f, 12.99f));
+        s.length = r.range(0.35f, 1.0f);
+        Life::hsv(p.hA + r.range(-0.03f, 0.03f), p.sA, p.vA, s.colA);
+        Life::hsv(p.hB + r.range(-0.03f, 0.03f), p.sB, p.vB, s.colB);
+        s.glow = r.range(0.15f, 0.55f);
+        s.speed = r.range(0.006f, 0.022f);
+        break;
+    }
     }
     s.size *= g_cfg.size;
     return s;
@@ -170,24 +262,36 @@ void tangent(const float n[3], float a, float out[3])
 void spawnColony(const float at[3], const float n[3], float camDist, float depth)
 {
     Life::Rng& r = g_rng;
-    // kind weights: polyp 35, sea pen 15, starfish 25, sea cucumber 25 at 12 m; starfish favour the bright shallows
-    // where their colours show (40 at 4 m or less, 15 at 20 m or more), the difference taken from or given to the
-    // polyps; crawlers only farther out (no pop-in)
+    // Per-planet benthic flavor: some planets lean Burgess Shale (Hallucigenia, Wiwaxia, Opabinia), others classic reef.
+    Life::Rng pr = Life::speciesRng(Life::kSeabedGroup, -2);
+    const bool cambrianRich = pr.next() < 0.55f;
     const float shallow = 1.0f - std::clamp((depth - 4.0f) / 16.0f, 0.0f, 1.0f);   // 1 at <= 4 m, 0 at >= 20 m
-    const float star = 15.0f + 25.0f * shallow;
-    const float polyp = 60.0f - star;
+    const float star = 12.0f + 18.0f * shallow;
+    const float polyp = 42.0f - 12.0f * shallow;
+    const float pen = 13.0f;
+    const float rem = (std::max)(10.0f, 100.0f - star - polyp - pen);   // crawler pool (~33..45%)
+    const float wCuc = rem * (cambrianRich ? 0.20f : 0.34f);
+    const float wHall = rem * (cambrianRich ? 0.28f : 0.22f);
+    const float wWiw = rem * (cambrianRich ? 0.28f : 0.24f);
+    const float wOpa = rem - wCuc - wHall - wWiw;
+    const float weights[Benthos::kKinds] = { polyp, pen, star, wCuc, wHall, wWiw, wOpa };
     float pick = r.next() * 100.0f;
-    int kind = pick < polyp ? Benthos::kPolyp
-             : pick < polyp + 15.0f ? Benthos::kSeaPen
-             : pick < polyp + 15.0f + star ? Benthos::kStarfish
-                                           : Benthos::kCucumber;
+    int kind = Benthos::kOpabinia;
+    for (int k = 0; k < Benthos::kKinds; ++k) {
+        pick -= weights[k];
+        if (pick <= 0.0f) {
+            kind = k;
+            break;
+        }
+    }
     if (!(kind == Benthos::kPolyp || kind == Benthos::kSeaPen) && camDist < 10.0f) kind = Benthos::kPolyp;
-    static const int fewest[4] = { 2, 1, 2, 1 }, richest[4] = { 4, 3, 4, 3 };
+    static const int fewest[Benthos::kKinds] = { 2, 1, 2, 1, 1, 1, 1 };
+    static const int richest[Benthos::kKinds] = { 4, 3, 4, 3, 3, 3, 3 };
     const int species = Life::pickSpecies(
         r, Life::catalogueSize(Life::kSeabedGroup + static_cast<std::uint32_t>(kind), fewest[kind], richest[kind]));
     const Species sp = makeSpecies(kind, species);
-    static const float most[4] = { 12.0f, 6.0f, 3.0f, 4.0f };
-    static const float reach[4] = { 1.0f, 1.0f, 2.5f, 2.0f };
+    static const float most[Benthos::kKinds] = { 12.0f, 6.0f, 3.0f, 3.0f, 3.0f, 4.0f, 3.0f };
+    static const float reach[Benthos::kKinds] = { 1.0f, 1.0f, 2.5f, 2.0f, 2.2f, 1.8f, 2.8f };
     const int members = 1 + static_cast<int>(std::pow(r.next(), 1.5f) * most[kind]);
     for (int m = 0; m < members && static_cast<int>(g_beings.size()) < (std::min)(g_target, Benthos::kMax); ++m) {
         Being b;
@@ -474,10 +578,12 @@ void Benthos::placementReport(float surfaceZ, char* out, int size)
     g_placed = Placements{};
 }
 
-void Benthos::kindCounts(int out[4])
+void Benthos::kindCounts(int out[kKinds])
 {
-    for (int k = 0; k < 4; ++k) out[k] = 0;
-    for (const Being& b : g_beings) ++out[b.sp.kind & 3];
+    for (int k = 0; k < kKinds; ++k) out[k] = 0;
+    for (const Being& b : g_beings) {
+        if (b.sp.kind >= 0 && b.sp.kind < kKinds) ++out[b.sp.kind];
+    }
 }
 
 void Benthos::setPlayer(const float pos[3], bool known)
@@ -494,7 +600,7 @@ float Benthos::floorDepth()
     for (const FloorHit& h : g_floor) {
         if (h.at && now - h.at < 8000) depths[n++] = h.depth;
     }
-    if (n < 6) return -1.0f;
+    if (n < 3) return -1.0f;
     std::nth_element(depths, depths + n / 2, depths + n);
     return depths[n / 2];
 }
@@ -508,7 +614,7 @@ void Benthos::readSamples(const float* results4, int count, const float camAt[3]
         const float z = camAt[2] + r[2];
         const float hit[3] = { camAt[0] + r[0], camAt[1] + r[1], z };
         if (nearPlayer(hit)) continue;
-        if (z > surfaceZ - 0.4f || (surfaceZ - z < 3.0f && z > camAt[2] - 0.3f) || Life::len3(r) > 40.0f) continue;
+        if (z > surfaceZ - 0.35f || (surfaceZ - z < 3.0f && z > camAt[2] - 0.15f) || Life::len3(r) > 40.0f) continue;
         g_floor[g_floorNext++ % 32] = { surfaceZ - z, GetTickCount64() };
     }
     if (count <= 0 || static_cast<int>(g_beings.size()) >= g_target || g_clock - g_lastSpawn < 0.25f) return;
