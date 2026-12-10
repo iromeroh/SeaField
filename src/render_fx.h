@@ -37,6 +37,10 @@ struct Config
     float refraction{ 1.0f };         // what is above the surface, seen from below, wavers with the waves (0 = off)
     float lamp{ 1.0f };               // the helmet light's strength on our creatures (0 = off)
     float lampBeam{ 1.0f };           // volumetric scatter plume of the diver's lamp beam in water (0 = off)
+    float caustics{ 1.0f };           // seabed caustics: wave-focused sunlight on the ground (0 = off)
+    float causticsScale{ 1.2f };      // caustic pattern frequency (1/m): higher = smaller cells
+    float causticsBlur{ 0.12f };      // how fast the pattern blurs with depth (per metre)
+    float causticsShadows{ 1.0f };    // structures above the water shade the caustics (screen-space; 0 = off)
 };
 
 // Main thread, every frame: the water state from UnderwaterFx.
@@ -56,6 +60,7 @@ struct WaterView
     float player[3]{};           // the player character's position (feet), world
     bool playerOk{ false };
     bool helmetLight{ false };   // the player's helmet light is on (lights our creatures, render_fx.cpp)
+    int causticsMode{ 0 };       // live (Numpad .): 0 as configured, 1 without shadows, 2 off
 };
 
 bool install(Logger& logger, const Config& config);

@@ -82,6 +82,7 @@ struct FxState
     std::size_t raysOffset{ 0 };
     float surfaceGain{ 1.0f };     // Numpad / and *: surface (sky window) brightness, live
     float inscatterGain{ 1.0f };   // Numpad - / +: water colour brightness of the shader, live
+    int causticsMode{ 0 };         // Numpad .: 0 as configured, 1 without shadows, 2 off
     bool resolved{ false };
     void* instance{ nullptr };     // we hold one reference
     float presence{ 0.0f };        // 0..1 fade in/out across the surface
@@ -1034,6 +1035,7 @@ void publishWaterView(float depth)
         v.inscatter[c] = wp.hazeColour[c] * std::exp(-wp.kd[c] * v.cameraDepth) * g_fx.inscatterGain * light;
     }
     v.surfaceGain = g_fx.surfaceGain;
+    v.causticsMode = g_fx.causticsMode;
     float skyWind[8]{};
     if (v.strength > 0.0f) {
         float strength = 0.0f, dir[2]{ 1.0f, 0.0f };
@@ -1138,6 +1140,14 @@ void frame()
                           "current surface_brightness)", g_fx.surfaceGain);
             g_logger->info(line);
         }
+        static bool wasE = false;
+        const bool eK = g_config.causticsKey > 0 && (GetAsyncKeyState(g_config.causticsKey) & 0x8000) != 0;
+        if (eK && !wasE) {
+            g_fx.causticsMode = (g_fx.causticsMode + 1) % 3;
+            static const char* const names[3] = { "on", "on, no shadows", "off" };
+            g_logger->info(std::string("[fx] seabed caustics: ") + names[g_fx.causticsMode]);
+        }
+        wasE = eK;
         wasC = cK;
         wasD = dK;
         wasA = a;

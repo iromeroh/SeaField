@@ -55,6 +55,7 @@ struct Config
     int experimentKeyB{ 0x6B };   // Numpad +: x2
     int surfaceKeyDown{ 0x6F };   // Numpad /: surface (sky window) brightness x0.5
     int surfaceKeyUp{ 0x6A };     // Numpad *: x2
+    int causticsKey{ 0x6E };      // Numpad .: seabed caustics on -> without shadows -> off (FPS comparison)
     int sunProbeKey{ 0x23 };      // End: log Sky unit vectors (find the sun direction)
     std::vector<Experiment> experiments[2]{
         // in-memory indices (the loaded block is reordered vs. the DNAM file): 34-36 = file 4-6 per-channel triple

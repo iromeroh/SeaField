@@ -456,3 +456,20 @@ depth estimate and ground fits ignore points within 2.5 m sideways and -1..+3 m 
     `ENV_CND_BaseO2_Reduce` (`0023C7B6`, appends `AND PD_CND_BreatherAtmo == 0`): enables breathing in temperate
     pressurized non-O2 atmospheres (`CO2`, `N2`, `H2`, `M`) and removes the `Low O2` stamina penalty while wearing
     the rebreather, while vacuum, corrosive atmospheres, extreme heat/cold, and solar radiation still require a spacesuit.
+
+## 2026-12-09: seabed caustics in the water shader (S3), CONFIRMED in game 2026-12-09
+
+User: "it looks pretty amazing ... with no noticeable frame rate drop (outside vs underwater)".
+
+User: "can [caustics] work with the shaders now?" / "want to test the fps impact". In the water PS (render_fx.cpp):
+each scene point P (camera-relative, from depth) traces the refracted sun back to its surface entry and samples the
+shafts' focus() pattern there (own frequency, [Shader] caustics_scale 1.2/m); the dual-source transmit factor is
+multiplied by 1 + g (f - 0.15) (scene is R11G11B10_FLOAT, not clamped). g: strength (caustics), facing = N.sun with
+N from ddx/ddy of P (taken outside branches), daylight, sunBlocked() shade (caustics_shadows), blur 1/(1 + depth *
+caustics_blur), Kd fade with depth, footprint anti-alias. Constants: water pass now 56 (kWaterConstants, + caus);
+creature passes still copy the first 52. Live key caustics_key (Numpad . 0x6E): on -> no shadows -> off, logged
+"[fx] seabed caustics: ..." for FPS A/B.
+Creatures (2026-12-09, untested): causticGain(wpos) in the creature shader multiplies the direct sunlight of fish
+(PS) and of jellies / seabed life (litBy) by the same pattern. The creature root signature is full (63 + table), so
+drawFish copies the caustic settings into water slots creature shaders never read: misc.x strength, misc2.x
+frequency, misc2.z blur. No derivatives there (branches): footprint from distance. No shadowing on creatures.

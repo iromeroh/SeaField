@@ -81,6 +81,8 @@ brightness_up_key = 0x6B
 ; (0x6F = Numpad /, 0x6A = Numpad *)
 surface_down_key = 0x6F
 surface_up_key = 0x6A
+; Numpad . cycles the seabed caustics: on -> on without shadows -> off (logged), to compare FPS
+caustics_key = 0x6E
 
 [Shader]
 ; Distance fade drawn into the 3D scene: the farther a pixel is from your eyes underwater, the more its colours
@@ -107,6 +109,12 @@ refraction = 1.0
 lamp = 1.0
 ; volumetric underwater scatter plume / cone of the diver's lamp beam (0 = off, 1 = normal, 2 = strong)
 lamp_beam = 1.0
+; seabed caustics: wave-focused sunlight dancing on the ground (0 = off); pattern frequency (1/m, higher = smaller
+; cells); blur per metre of depth; structures above the water shade them (0 = off, saves a few depth reads)
+caustics = 1.0
+caustics_scale = 1.2
+caustics_blur = 0.12
+caustics_shadows = 1.0
 ; brightness of the sun's glare through the surface
 glint = 20
 ; --- surface waves seen from below (they follow the weather's wind) ---

@@ -118,6 +118,7 @@ void applyUnderwaterKey(const std::string& key, const std::string& value)
     else if (key == "sun_probe_key") c.sunProbeKey = parseKey(value, c.sunProbeKey);
     else if (key == "surface_down_key") c.surfaceKeyDown = parseKey(value, c.surfaceKeyDown);
     else if (key == "surface_up_key") c.surfaceKeyUp = parseKey(value, c.surfaceKeyUp);
+    else if (key == "caustics_key") c.causticsKey = parseKey(value, c.causticsKey);
     else if (key == "experiment_key_b" || key == "brightness_up_key") c.experimentKeyB = parseKey(value, c.experimentKeyB);
     else if (key == "experiment_a" || key == "experiment_b") {
         // "index*scale, index*scale, ..."
@@ -178,6 +179,10 @@ void applyShaderKey(const std::string& key, const std::string& value)
         else if (key == "refraction") c.refraction = std::stof(value);
         else if (key == "lamp") c.lamp = std::stof(value);
         else if (key == "lamp_beam") c.lampBeam = std::stof(value);
+        else if (key == "caustics") c.caustics = std::stof(value);
+        else if (key == "caustics_scale") c.causticsScale = std::stof(value);
+        else if (key == "caustics_blur") c.causticsBlur = std::stof(value);
+        else if (key == "caustics_shadows") c.causticsShadows = std::stof(value);
         else if (key == "shafts") c.shafts = std::stof(value);
         else if (key == "shaft_scale") c.shaftScale = std::stof(value);
         else if (key == "shaft_shadows") c.shaftShadows = std::stof(value);

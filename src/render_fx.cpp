@@ -42,7 +42,8 @@ constexpr UINT kJellyVerts = 4320;    // bell 10 x 24 quads (1440) + 24 tentacle
 constexpr UINT kBeingVerts = 1056;    // polyp/pen 930, hallucigenia 1008, wiwaxia 936, cucumber 792, opabinia 744
 constexpr int kProbeEntries = Fauna::kMaxProbes + Drifters::kMax + Benthos::kSamples + Benthos::kSnaps;
 constexpr UINT kProbeLag = 4;         // probe results are read this many frames after they were drawn
-constexpr UINT kNumConstants = 52;    // 13 float4, see the shader cbuffer
+constexpr UINT kNumConstants = 52;    // 13 float4 shared with the creature passes (they copy these first)
+constexpr UINT kWaterConstants = 56;  // + caus (seabed caustics), water pass only
 constexpr D3D12_RESOURCE_STATES kSceneState =
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
@@ -630,6 +631,7 @@ cbuffer Params : register(b0)
     float4 misc2;        // x surface blend 0..1, y camera ok (0 = no; else 1 + shaft shadow strength), z wave steepness, w wave speed
     float4 waves;        // x wave frequency multiplier, yz wind direction (world xy), w refraction strength (0 = off)
     float4 lampBeam;     // xyz camera-relative lamp position, w lamp illumination strength on creatures (0 = off)
+    float4 caus;         // seabed caustics: x strength (0 = off), y pattern frequency (1/m), z blur per metre of depth, w shadows
 };
 
 float4 VS(uint id : SV_VertexID) : SV_Position
@@ -759,6 +761,13 @@ PSOut PS(float4 pos : SV_Position)
     float dist = min(viewZ / max(dot(d, fwd), 1e-3), misc.x);
 
     float h0 = inscDepth.w;                                   // camera depth below the surface
+    // seabed caustics (2026-12-09): the scene point's own surface normal and pixel footprint, from screen derivatives
+    // (taken here, outside any branch)
+    float3 P = d * (viewZ / max(dot(d, fwd), 1e-3));          // camera-relative position of the scene point
+    float3 dPx = ddx(P), dPy = ddy(P);
+    float3 N = normalize(cross(dPx, dPy) + 1e-7);
+    if (dot(N, d) > 0) N = -N;
+    float footprint = (length(dPx.xy) + length(dPy.xy)) * caus.y;   // pattern cells per pixel
     float tSurf = d.z > 1e-4 ? h0 / d.z : 1e9;                // ray length to the surface
     bool beyondSurface = tSurf < dist + 0.3;                  // the pixel is the surface or something above it
     float path = min(dist, tSurf);                            // the underwater part of the ray
@@ -842,6 +851,27 @@ PSOut PS(float4 pos : SV_Position)
 
     float3 add = max(insc + shaftLight + beamLight, 0);
     float3 mult = t;
+
+    // seabed caustics: the light each point receives came through the surface at entry (along the refracted sun);
+    // the wave focus pattern there (the shafts' own, finer) brightens it. Sharp in the shallows, blurring and fading
+    // with depth, only on faces turned to the sun, none where something above the water shades it. A multiplier on
+    // the scene (scene is R11G11B10_FLOAT: the dual-source factor is not clamped to 1).
+    if (caus.x > 0 && sunDay.w > 0 && sun.z > 0.05 && !beyondSurface && raw > 0 && dist < misc.x * 0.98)
+    {
+        float depthP = h0 - P.z;
+        float facing = saturate(dot(N, sun));
+        float aa = saturate(1.5 - footprint * 3);              // far / grazing: the pattern averages out
+        if (depthP > 0.02 && facing > 0 && aa > 0)
+        {
+            float2 shift = sun.xy * (depthP / sun.z);
+            float f = focus(camScreen.xy + P.xy + shift, caus.y, misc.y);
+            float sharp = 1 / (1 + depthP * caus.z);
+            float lit = caus.w > 0 ? 1 - sunBlocked(float3(P.xy + shift, h0), ign(pos.xy)) : 1;
+            float g = caus.x * facing * sunDay.w * lit * sharp * aa * smoothstep(0.02, 0.4, depthP)
+                      * exp(-dot(kd, 0.333.xxx) * depthP) * 2.5;
+            mult *= 1 + g * (f - 0.15);
+        }
+    }
     if (beyondSurface)
     {
         // the surface from below: animated waves tilt it; within the critical angle (48.6 degrees from the local
@@ -968,6 +998,23 @@ float focus(float2 p, float freq, float t)
     float b = vnoise((p - ripple * t) * freq * 1.7);
     float r = 1 - abs(a + b - 1);
     return r * r * r * r;
+}
+// Seabed caustics on creatures (2026-12-09): the water pass's own pattern at the point where this point's sunlight
+// entered the surface; multiplies the direct sunlight only. The creature passes carry the caustic settings in water
+// constants they never read: misc.x strength, misc2.x pattern frequency (1/m), misc2.z blur per metre of depth.
+// No screen derivatives (callers branch): the pixel footprint is estimated from the distance.
+float causticGain(float3 wpos)
+{
+    float3 sun = sunDay.xyz;
+    if (misc.x <= 0 || sunDay.w <= 0 || sun.z <= 0.05) return 1;
+    float depthP = inscDepth.w - wpos.z;
+    if (depthP <= 0.02) return 1;
+    float cells = length(wpos) * 1.4 / camScreen.w * misc2.x;   // pattern cells per pixel
+    float aa = saturate(1.5 - cells * 3);
+    if (aa <= 0) return 1;
+    float f = focus(camScreen.xy + wpos.xy + sun.xy * (depthP / sun.z), misc2.x, misc.y);
+    float g = misc.x * aa * smoothstep(0.02, 0.4, depthP) / (1 + depthP * misc2.z) * 3.0;
+    return 1 + g * (f - 0.15);
 }
 float ign(float2 px) { return frac(52.9829189 * frac(dot(px, float2(0.06711056, 0.00583715)))); }
 
@@ -1548,7 +1595,7 @@ float4 PS(VSOut i) : SV_Target
         }
     }
     float3 ambient = lightHue(inscDepth.xyz * 0.5 + skyBelow * 0.12 * down * saturate(N.z * 0.5 + 0.5), down);
-    float3 diffuse = lightHue(skyBelow * 0.35 * down, down) * saturate(dot(N, sun)) * day;
+    float3 diffuse = lightHue(skyBelow * 0.35 * down, down) * saturate(dot(N, sun)) * day * causticGain(i.wpos);
     float3 col = albedo * (ambient + diffuse + lampLight(N, i.wpos)) * fishParams.x;
 
     // iridescent scales / metallic chitin sheen (flashes in sunlight AND under the diver's helmet lamp!)
@@ -1617,7 +1664,7 @@ float3 litBy(float3 N, float3 wpos, float3 albedo)
     float3 down = exp(-kdStr.xyz * depthBelow);
     float3 sky = surfGlint.xyz;
     float3 ambient = lightHue(inscDepth.xyz * 0.5 + sky * 0.12 * down * saturate(N.z * 0.5 + 0.5), down);
-    float3 diffuse = lightHue(sky * 0.35 * down, down) * saturate(dot(N, sunDay.xyz)) * sunDay.w;
+    float3 diffuse = lightHue(sky * 0.35 * down, down) * saturate(dot(N, sunDay.xyz)) * sunDay.w * causticGain(wpos);
     return albedo * (ambient + diffuse + lampLight(N, wpos));
 }
 float3 fogged(float3 col, float3 wpos)
@@ -2910,7 +2957,7 @@ bool createPipeline(GCL* cl)
     D3D12_DESCRIPTOR_RANGE range{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0 };   // t0 depth, t1 scene copy
     D3D12_ROOT_PARAMETER params[2]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[0].Constants = { 0, 0, kNumConstants };
+    params[0].Constants = { 0, 0, kWaterConstants };
     params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[1].DescriptorTable = { 1, &range };
@@ -3346,6 +3393,10 @@ void drawFish(GCL* cl, ID3D12Resource* depth, D3D12_CPU_DESCRIPTOR_HANDLE rtv, c
 
     float constants[kFishConstants];
     std::memcpy(constants, waterConstants, sizeof(float) * kNumConstants);
+    // caustics: into water slots the creature shaders never read (misc.x, misc2.x, misc2.z; see causticGain)
+    constants[32] = waterConstants[52];   // strength (0 when off or toggled off live)
+    constants[40] = waterConstants[53];   // pattern frequency
+    constants[42] = waterConstants[54];   // blur per metre of depth
     const auto offset = [&](const float* row) {
         return static_cast<float>(static_cast<double>(row[0]) * cam.pos[0] + static_cast<double>(row[1]) * cam.pos[1] +
                                   static_cast<double>(row[2]) * cam.pos[2] + row[3]);
@@ -3613,7 +3664,10 @@ void drawWater(void* ctx, void* res)
             lampPos[0] = lampPos[1] = lampPos[2] = 0.0f;   // implausibly far (camera elsewhere): from the camera
         }
     }
-    const float constants[kNumConstants] = {
+    // seabed caustics, live mode (Numpad .): 0 as configured, 1 without shadows, 2 off
+    const float caustics = v.causticsMode == 2 ? 0.0f : g_cfg.caustics;
+    const float causticShadows = v.causticsMode == 0 ? g_cfg.causticsShadows : 0.0f;
+    const float constants[kWaterConstants] = {
         v.kd[0] * ds, v.kd[1] * ds, v.kd[2] * ds, nearPlane,
         v.kd[0], v.kd[1], v.kd[2], (std::min)(1.0f, v.strength),
         v.inscatter[0] * gain, v.inscatter[1] * gain, v.inscatter[2] * gain, (std::max)(0.0f, v.cameraDepth),
@@ -3628,6 +3682,7 @@ void drawWater(void* ctx, void* res)
         g_cfg.surfaceBlend, cam.ok ? 1.0f + (std::max)(0.0f, g_cfg.shaftShadows) : 0.0f, steep, speed,
         1.0f / (g_cfg.waveSize * size), v.windDir[0], v.windDir[1], refract ? g_cfg.refraction : 0.0f,
         lampPos[0], lampPos[1], lampPos[2], v.helmetLight ? g_cfg.lamp : 0.0f,
+        caustics, g_cfg.causticsScale, g_cfg.causticsBlur, causticShadows,
     };
     const D3D12_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(sd.Width), static_cast<float>(sd.Height), 0.0f, 1.0f };
     const D3D12_RECT sc{ 0, 0, static_cast<LONG>(sd.Width), static_cast<LONG>(sd.Height) };
@@ -3645,7 +3700,7 @@ void drawWater(void* ctx, void* res)
     cl->SetDescriptorHeaps(1, &g_gpu.srvHeap);
     cl->SetPipelineState(g_gpu.pso);
     cl->SetGraphicsRootSignature(g_gpu.root);
-    cl->SetGraphicsRoot32BitConstants(0, kNumConstants, constants, 0);
+    cl->SetGraphicsRoot32BitConstants(0, kWaterConstants, constants, 0);
     cl->SetGraphicsRootDescriptorTable(1, srvGpu);
     cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     cl->RSSetViewports(1, &vp);
