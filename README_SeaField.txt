@@ -1,11 +1,11 @@
 ========================================================================
- PlayerDiving - Version 1.0
+ SeaField - Version 1.0
  Underwater Diving, Optics, Marine Life & Aquatic Rebreather for Starfield
 ========================================================================
 
 DESCRIPTION
 -----------
-PlayerDiving adds full underwater exploration to Starfield. Dive freely beneath
+SeaField adds full underwater exploration to Starfield. Dive freely beneath
 the surface in first or third person, explore oceans and lakes lit by
 physically inspired water absorption, wind-driven surface waves, sunlight
 shafts, and volumetric diver-lamp beams, encounter endemic procedural marine
@@ -77,7 +77,7 @@ INSTALLATION
 ------------
 Vortex / Mod Organizer 2 (Recommended):
   1. Install the *_Vortex.zip archive with your mod manager.
-  2. Enable the mod and make sure PlayerDiving.esm is enabled in your load
+  2. Enable the mod and make sure SeaField.esm is enabled in your load
      order.
   3. Launch Starfield through SFSE.
 
@@ -86,23 +86,23 @@ Manual Installation (PC):
     directory (next to Starfield.exe) and merge when prompted.
   - From *_Creations_PC.zip: extract the contents directly into your
     Starfield\Data folder.
-  - Enable *PlayerDiving.esm in:
+  - Enable *SeaField.esm in:
       %LOCALAPPDATA%\Starfield\Plugins.txt
   - Launch Starfield through SFSE.
 
 Updating:
-  - Overwrite all files except Data\SFSE\Plugins\PlayerDiving.ini if you have
-    customized your settings. Compare your INI with PlayerDiving.ini.example
+  - Overwrite all files except Data\SFSE\Plugins\SeaField.ini if you have
+    customized your settings. Compare your INI with SeaField.ini.example
     to see any newly added options.
 
 Uninstalling:
   - Disable/remove the mod in your mod manager, or delete:
-      Data\PlayerDiving.esm
-      Data\PlayerDiving - Main.ba2
-      Data\SFSE\Plugins\PlayerDiving.dll
-      Data\SFSE\Plugins\PlayerDiving.ini
-      Data\SFSE\Plugins\PlayerDiving.ini.example
-  - Remove *PlayerDiving.esm from Plugins.txt if installed manually.
+      Data\SeaField.esm
+      Data\SeaField - Main.ba2
+      Data\SFSE\Plugins\SeaField.dll
+      Data\SFSE\Plugins\SeaField.ini
+      Data\SFSE\Plugins\SeaField.ini.example
+  - Remove *SeaField.esm from Plugins.txt if installed manually.
 
 
 CONTROLS
@@ -118,7 +118,7 @@ Live Underwater Tuning Keys (optional, active only while submerged):
   Numpad - / +       Halve / double underwater in-scatter brightness
   Numpad / / *       Halve / double underwater surface sky brightness
   Numpad .           Cycle seabed caustics (on -> no shadows -> off)
-  (Values are logged so you can copy preferred numbers into PlayerDiving.ini.)
+  (Values are logged so you can copy preferred numbers into SeaField.ini.)
 
 
 AQUATIC REBREATHER - WHERE TO GET IT
@@ -144,9 +144,9 @@ around visibly wearing the mask.
 CONFIGURATION
 -------------
 All settings live in:
-  Data\SFSE\Plugins\PlayerDiving.ini
+  Data\SFSE\Plugins\SeaField.ini
 
-Every option is documented in Data\SFSE\Plugins\PlayerDiving.ini.example:
+Every option is documented in Data\SFSE\Plugins\SeaField.ini.example:
   [General]     Log verbosity (loglevel)
   [Dive]        Dive/rise keys, speeds, buoyancy, pitch steering
   [Underwater]  Depth tint, adaptation, oxygen bar, custom water profiles,
@@ -165,14 +165,14 @@ Every option is documented in Data\SFSE\Plugins\PlayerDiving.ini.example:
 
 COMPATIBILITY & LOAD ORDER
 --------------------------
-- PlayerDiving.esm is a light master (ESL-flagged ESM) and uses a minimal
+- SeaField.esm is a light master (ESL-flagged ESM) and uses a minimal
   footprint.
 - To support non-O2 pressurized atmosphere breathing with the Aquatic
-  Rebreather, PlayerDiving.esm edits two vanilla condition forms:
+  Rebreather, SeaField.esm edits two vanilla condition forms:
     ENV_CND_CanBreathe_Completely (001BBAB4)
     ENV_CND_BaseO2_Reduce         (0023C7B6)
   If you use another survival or environmental overhaul that edits those same
-  records, load PlayerDiving.esm after it (or create a simple compatibility
+  records, load SeaField.esm after it (or create a simple compatibility
   patch) to keep pressurized-atmosphere rebreather support active.
 - Store availability adds the Aquatic Rebreather to 9 vanilla vendor container
   leveled lists. If another mod overwrites the same vendor lists, the
@@ -185,12 +185,12 @@ COMPATIBILITY & LOAD ORDER
 TROUBLESHOOTING
 ---------------
 - Log file:
-    Documents\My Games\Starfield\SFSE\Logs\PlayerDiving.log
+    Documents\My Games\Starfield\SFSE\Logs\SeaField.log
 - If underwater visuals or the Aquatic Rebreather do not appear, confirm that
-  PlayerDiving.esm is enabled in your load order and that you launched via
+  SeaField.esm is enabled in your load order and that you launched via
   sfse_loader.exe.
 - If you want detailed per-second swim/underwater status entries for tuning,
-  set diagnostics = true under [Dive] and/or [Underwater] in PlayerDiving.ini.
+  set diagnostics = true under [Dive] and/or [Underwater] in SeaField.ini.
 
 
 LICENSE & CREDITS

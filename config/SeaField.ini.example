@@ -1,5 +1,5 @@
-; PlayerDiving: copy to Data\SFSE\Plugins\PlayerDiving.ini
-; Log: Documents\My Games\Starfield\SFSE\Logs\PlayerDiving.log
+; SeaField: copy to Data\SFSE\Plugins\SeaField.ini
+; Log: Documents\My Games\Starfield\SFSE\Logs\SeaField.log
 
 [General]
 loglevel = info
@@ -7,7 +7,7 @@ loglevel = info
 [Dive]
 ; true / false: diving (false = vanilla swimming, the mod only logs)
 enabled = true
-; true / false: a status line in PlayerDiving.log every second while you swim
+; true / false: a status line in SeaField.log every second while you swim
 diagnostics = false
 ; hold to swim down / up: a letter, or a virtual-key code (0x20 = Space). Both stand down while a free camera is on
 dive_key = C
@@ -29,14 +29,14 @@ acceleration = 4.0
 take_over_margin = 0.25
 
 [Underwater]
-; How things look while your camera is underwater (needs PlayerDiving.esm). Two layers work together:
+; How things look while your camera is underwater (needs SeaField.esm). Two layers work together:
 ;   - a whole-screen tint and dimming that grows with how deep you are (this section);
 ;   - a per-pixel fade with viewing distance, drawn into the 3D scene ([Shader] below).
 ; Each water type has its own colour behaviour (see "water =" further down).
 
 ; true / false: the whole underwater look
 enabled = true
-; true / false: a status line in PlayerDiving.log every 2 s while underwater (handy when tuning)
+; true / false: a status line in SeaField.log every 2 s while underwater (handy when tuning)
 diagnostics = false
 ; metres: how far below the surface the camera must be before the underwater look switches on
 start_depth = 0.05

@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <vector>
 
-// Underwater optics. Our image space modifier PD_UnderwaterImod (PlayerDiving.esm) is triggered once while the
+// Underwater optics. Our image space modifier PD_UnderwaterImod (SeaField.esm) is triggered once while the
 // first-person camera is underwater; every frame the DLL rewrites its Cinematic tint and fade colours from a
 // physical model of the water the player is in:
 //
@@ -19,7 +19,7 @@
 //
 // Kd values are measured diffuse attenuation coefficients (1/m; Jerlov water types for oceans, turbid coastal and
 // lake values for algae, silt and mud) mapped to the vanilla water forms, overridable per water form in the INI.
-// Without PlayerDiving.esm it falls back to plain darkening with vanilla Pitch_Black_Imod.
+// Without SeaField.esm it falls back to plain darkening with vanilla Pitch_Black_Imod.
 namespace UnderwaterFx
 {
 struct WaterProfile
@@ -46,7 +46,7 @@ struct Config
     float brightnessFloor{ 0.04f }; // never darker than this (keeps abyssal dives playable)
     float fadePerSecond{ 20.0f };    // how fast the effect fades in/out when the camera crosses the surface
     bool oxygenBar{ true };          // the HUD oxygen bar shows the breath left underwater (no helmet)
-    std::uint32_t fallbackImod{ 0x00194259 };   // Pitch_Black_Imod, used only without PlayerDiving.esm
+    std::uint32_t fallbackImod{ 0x00194259 };   // Pitch_Black_Imod, used only without SeaField.esm
     WaterProfile fallback{};        // unknown water forms (Jerlov type II ocean)
     std::vector<WaterProfile> profiles;   // INI overrides
     // Research: log the water form's DNAM block and toggle in-memory scalings with two keys while underwater.

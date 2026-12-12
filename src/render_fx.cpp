@@ -2907,7 +2907,7 @@ bool compileShaders()
 {
     ID3DBlob* errors = nullptr;
     const auto compile = [&](const char* entry, const char* target, ID3DBlob** out) {
-        const HRESULT hr = D3DCompile(kShader, sizeof(kShader) - 1, "PlayerDivingWater", nullptr, nullptr, entry, target,
+        const HRESULT hr = D3DCompile(kShader, sizeof(kShader) - 1, "SeaFieldWater", nullptr, nullptr, entry, target,
                                       D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, out, &errors);
         if (FAILED(hr)) {
             g_logger->error(std::string("[shader] compile ") + entry + " failed: " +
@@ -2924,7 +2924,7 @@ bool compileShaders()
     }
     if (Fauna::config().enabled || Drifters::config().enabled || Benthos::config().enabled) {
         const auto fish = [&](const char* entry, const char* target, ID3DBlob** out) {
-            const HRESULT hr = D3DCompile(kFishShader, sizeof(kFishShader) - 1, "PlayerDivingFish", nullptr, nullptr,
+            const HRESULT hr = D3DCompile(kFishShader, sizeof(kFishShader) - 1, "SeaFieldFish", nullptr, nullptr,
                                           entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, out, &errors);
             if (FAILED(hr)) {
                 g_logger->error(std::string("[fauna] compile ") + entry + " failed: " +

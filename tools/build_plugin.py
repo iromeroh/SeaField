@@ -1,4 +1,4 @@
-"""Build PlayerDiving.esm (light master) with PyField:
+"""Build SeaField.esm (light master) with PyField:
 
     0x800  PD_UnderwaterImod (IMAD)     underwater optics modifier (REFL from Pitch_Black_Imod + sentinel DIFF)
     0x801..0x805  (retired/reserved)    removed sun-aimed caustic light (docs/CAUSTICS_LIGHT.md); never reused
@@ -13,7 +13,7 @@
     Overrides                           adds PD_Breather to 9 major vendor lists; extends ENV_CND_CanBreathe_Completely
                                         (001BBAB4) and ENV_CND_BaseO2_Reduce (0023C7B6) for pressurized non-O2 breathing
 
-Run: python player_diving/tools/build_plugin.py [--out PATH]  ->  player_diving/build/PlayerDiving.esm
+Run: python player_diving/tools/build_plugin.py [--out PATH]  ->  player_diving/build/SeaField.esm
 """
 import argparse
 import json
@@ -32,7 +32,7 @@ from refl import Refl                              # noqa: E402
 
 GAME = Path(json.loads((ROOT / 'config' / 'paths.json').read_text(encoding='utf-8'))['game_root'])
 DATA = GAME / 'Data'
-DEFAULT_OUT = ROOT / 'build' / 'PlayerDiving.esm'
+DEFAULT_OUT = ROOT / 'build' / 'SeaField.esm'
 PITCH_BLACK = 0x194259
 
 # Sentinels: must match kTintSentinel / kFadeSentinel in src/underwater_fx.cpp.
@@ -337,7 +337,7 @@ def main():
         assert any(p.endswith('TintColorValue.Value.x') and abs(v - 0.1234567) < 1e-6 for p, _, v, _ in check)
 
         plugin = Plugin.create(out.name, 'starfield', ['Starfield.esm'], flags=0x1 | 0x100, author='comespm',
-                               description='Player Diving: underwater optics and aquatic rebreather')
+                               description='SeaField: underwater diving, optics, marine life, and aquatic rebreather')
         plugin.set_master_kinds({'Starfield.esm': 'full'})
         with plugin.transaction() as tx:
             imad = tx.new_record('IMAD', 'PD_UnderwaterImod')

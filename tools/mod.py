@@ -1,15 +1,15 @@
-"""Install / retire PlayerDiving in the game folder. Run with the game closed.
+"""Install / retire SeaField in the game folder. Run with the game closed.
 
-    python player_diving/tools/mod.py install [--check]   copy DLL + ESM + INI example, enable the ESM
+    python player_diving/tools/mod.py install [--check]   copy DLL + ESM + BA2 + INI example, enable the ESM
     python player_diving/tools/mod.py retire  [--check]   back up INI + log, remove everything, disable the ESM
     python player_diving/tools/mod.py status              what is in the game now
 
 Shortcuts: player_diving/install.cmd, player_diving/retire.cmd.
 
-- The game's PlayerDiving.ini may carry the player's edits: install never overwrites it. When the game has none,
+- The game's SeaField.ini may carry the player's edits: install never overwrites it. When the game has none,
   install restores the INI from the newest retire backup (else the example).
 - retire writes backups/retired_<date>_<time>/ (INI, log), deletes exactly the files in GAME_FILES and removes only
-  the `*PlayerDiving.esm` line from Plugins.txt.
+  the `*SeaField.esm` line from Plugins.txt.
 - Both refuse to run while Starfield.exe is running.
 """
 import argparse
@@ -26,24 +26,34 @@ GAME = Path(json.loads((ROOT / 'config' / 'paths.json').read_text(encoding='utf-
 DATA = GAME / 'Data'
 PLUGINS = DATA / 'SFSE' / 'Plugins'
 PLUGINS_TXT = Path.home() / 'AppData' / 'Local' / 'Starfield' / 'Plugins.txt'
-LOG = Path.home() / 'OneDrive' / 'Documentos' / 'My Games' / 'Starfield' / 'SFSE' / 'Logs' / 'PlayerDiving.log'
+LOG = Path.home() / 'OneDrive' / 'Documentos' / 'My Games' / 'Starfield' / 'SFSE' / 'Logs' / 'SeaField.log'
 BACKUPS = ROOT / 'backups'
-ESM = 'PlayerDiving.esm'
-MAIN_BA2 = 'PlayerDiving - Main.ba2'
-INI = PLUGINS / 'PlayerDiving.ini'
-EXAMPLE = ROOT / 'config' / 'PlayerDiving.ini.example'
+ESM = 'SeaField.esm'
+OLD_ESM = 'PlayerDiving.esm'
+MAIN_BA2 = 'SeaField - Main.ba2'
+INI = PLUGINS / 'SeaField.ini'
+EXAMPLE = ROOT / 'config' / 'SeaField.ini.example'
 
 # Everything this mod puts in the game folder (retire removes exactly these).
 BUILT = [  # (source, destination)
-    (ROOT / 'build-vs' / 'Release' / 'PlayerDiving.dll', PLUGINS / 'PlayerDiving.dll'),
+    (ROOT / 'build-vs' / 'Release' / 'SeaField.dll', PLUGINS / 'SeaField.dll'),
     (ROOT / 'build' / ESM, DATA / ESM),
     (ROOT / 'build' / MAIN_BA2, DATA / MAIN_BA2),
-    (EXAMPLE, PLUGINS / 'PlayerDiving.ini.example'),
+    (EXAMPLE, PLUGINS / 'SeaField.ini.example'),
 ]
-# Files earlier builds put in the game folder (caustic light, loose breather meshes now packed in Main.ba2):
-# install and retire delete them so loose copies never shadow the BA2.
+# Files earlier builds put in the game folder (old PlayerDiving name, caustic light, loose breather meshes):
+# install and retire delete them cleanly (backing up any old PlayerDiving.ini first).
+OLD_INI = PLUGINS / 'PlayerDiving.ini'
 OBSOLETE = (
-    [DATA / 'PlayerDiving - Textures.ba2', DATA / 'Meshes' / 'PlayerDiving' / 'CausticsAddOn.nif']
+    [
+        DATA / 'PlayerDiving.esm',
+        DATA / 'PlayerDiving - Main.ba2',
+        DATA / 'PlayerDiving - Textures.ba2',
+        PLUGINS / 'PlayerDiving.dll',
+        PLUGINS / 'PlayerDiving.ini',
+        PLUGINS / 'PlayerDiving.ini.example',
+        DATA / 'Meshes' / 'PlayerDiving' / 'CausticsAddOn.nif',
+    ]
     + [DATA / 'Meshes' / 'PlayerDiving' / f'PD_Breather_{v}.nif' for v in ('M', 'F', 'GO')]
     + [DATA / 'Geometries' / 'PlayerDiving' / f'Breather_{v}_{p}.mesh'
        for v in ('M', 'F', 'GO')
@@ -64,24 +74,34 @@ def plugins_lines():
     return raw.split(newline), newline
 
 
+def is_esm_line(line: bytes, name: str):
+    return line.strip().lstrip(b'*').strip().lower() == name.lower().encode()
+
+
 def is_our_line(line: bytes):
-    return line.strip().lstrip(b'*').strip().lower() == ESM.lower().encode()
+    return is_esm_line(line, ESM)
 
 
-def esm_enabled():
+def esm_enabled(name: str = ESM):
     if not PLUGINS_TXT.exists():
         return None
     lines, _ = plugins_lines()
-    return any(is_our_line(l) for l in lines)
+    return any(is_esm_line(l, name) for l in lines)
 
 
 def newest_backup_ini():
-    candidates = sorted(BACKUPS.glob('retired_*/PlayerDiving.ini'), key=lambda p: p.stat().st_mtime)
+    candidates = sorted(BACKUPS.glob('retired_*/SeaField.ini'), key=lambda p: p.stat().st_mtime)
     return candidates[-1] if candidates else None
 
 
 def remove_obsolete(check):
-    """Delete files only earlier builds installed (the caustic light), then their folders if empty."""
+    """Delete files only earlier builds installed (old PlayerDiving files, caustic light, loose meshes)."""
+    if OLD_INI.exists():
+        keep = BACKUPS / 'migrated_from_PlayerDiving'
+        print(f'{"would back up" if check else "back up "} {OLD_INI.name} -> backups/{keep.name}/')
+        if not check:
+            keep.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(OLD_INI, keep / OLD_INI.name)
     for f in OBSOLETE:
         if f.exists():
             print(f'{"would remove" if check else "remove  "} {f.relative_to(GAME)} (no longer used)')
@@ -119,15 +139,21 @@ def install(check):
             shutil.copy2(src, INI)
     if not PLUGINS_TXT.exists():
         print(f'note     {PLUGINS_TXT} not found: enable {ESM} in your mod manager')
-    elif esm_enabled():
-        print(f'same     Plugins.txt lists {ESM}')
     else:
-        print(f'{"would add" if check else "add     "} *{ESM} to Plugins.txt')
-        if not check:
-            lines, newline = plugins_lines()
-            while lines and not lines[-1].strip():
-                lines.pop()
-            PLUGINS_TXT.write_bytes(newline.join(lines + [b'*' + ESM.encode(), b'']))
+        if esm_enabled(OLD_ESM):
+            print(f'{"would remove" if check else "remove  "} *{OLD_ESM} line from Plugins.txt')
+            if not check:
+                lines, newline = plugins_lines()
+                PLUGINS_TXT.write_bytes(newline.join(l for l in lines if not is_esm_line(l, OLD_ESM)))
+        if esm_enabled(ESM):
+            print(f'same     Plugins.txt lists {ESM}')
+        else:
+            print(f'{"would add" if check else "add     "} *{ESM} to Plugins.txt')
+            if not check:
+                lines, newline = plugins_lines()
+                while lines and not lines[-1].strip():
+                    lines.pop()
+                PLUGINS_TXT.write_bytes(newline.join(lines + [b'*' + ESM.encode(), b'']))
 
 
 def retire(check):
@@ -145,7 +171,7 @@ def retire(check):
         if not check:
             f.unlink()
     if not present:
-        print('nothing  no PlayerDiving files in the game folder')
+        print('nothing  no SeaField files in the game folder')
     remove_obsolete(check)
     if esm_enabled():
         print(f'{"would remove" if check else "remove  "} *{ESM} line from Plugins.txt')
@@ -164,7 +190,7 @@ def status():
 
 
 def main():
-    ap = argparse.ArgumentParser(description='Install / retire PlayerDiving in the game folder.')
+    ap = argparse.ArgumentParser(description='Install / retire SeaField in the game folder.')
     ap.add_argument('command', choices=['install', 'retire', 'status'])
     ap.add_argument('--check', action='store_true', help='show what would change, write nothing')
     a = ap.parse_args()

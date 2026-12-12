@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(PlayerDiving LANGUAGES CXX)
+project(SeaField LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -42,26 +42,26 @@ set(PLUGIN_SOURCES
     src/underwater_fx.cpp
 )
 
-add_library(PlayerDiving SHARED
+add_library(SeaField SHARED
     ${PLUGIN_SOURCES}
     ${COMMONLIB_SHARED_SOURCES}
     ${COMMONLIB_RE_SOURCES}
 )
 
-target_include_directories(PlayerDiving PRIVATE
+target_include_directories(SeaField PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${CMAKE_CURRENT_SOURCE_DIR}/../RadioSFSEPlugin/external/sfse"
     "${COMMONLIB_ROOT}/include"
     "${COMMONLIB_ROOT}/lib/commonlib-shared/include"
 )
 
-target_compile_definitions(PlayerDiving PRIVATE
+target_compile_definitions(SeaField PRIVATE
     WIN32_LEAN_AND_MEAN
     NOMINMAX
     _CRT_SECURE_NO_WARNINGS
 )
 
-target_link_libraries(PlayerDiving PRIVATE
+target_link_libraries(SeaField PRIVATE
     advapi32
     bcrypt
     d3d11
@@ -78,16 +78,16 @@ target_link_libraries(PlayerDiving PRIVATE
 )
 
 if(MSVC)
-    target_compile_options(PlayerDiving PRIVATE
+    target_compile_options(SeaField PRIVATE
         /bigobj
         /permissive-
         /FI"SFSE/Impl/PCH.h"
     )
-    target_link_options(PlayerDiving PRIVATE
+    target_link_options(SeaField PRIVATE
         "/DEF:${CMAKE_CURRENT_SOURCE_DIR}/exports.def"
     )
 endif()
 
-set_target_properties(PlayerDiving PROPERTIES
-    OUTPUT_NAME "PlayerDiving"
+set_target_properties(SeaField PROPERTIES
+    OUTPUT_NAME "SeaField"
 )

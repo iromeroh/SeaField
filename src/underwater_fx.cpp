@@ -512,7 +512,7 @@ void pollSunProbe()
 using AddSpellFn = bool (*)(void* actor, void* spell, bool unk);
 
 // Our plugin's forms by local ID. Only some form types keep editor IDs at runtime (IMAD does, SPEL doesn't), so the
-// runtime prefix of PD_UnderwaterImod (local 0x800) tells where PlayerDiving.esm loaded.
+// runtime prefix of PD_UnderwaterImod (local 0x800) tells where SeaField.esm loaded.
 std::uint32_t formIdOf(void* form)
 {
     __try {
@@ -807,7 +807,7 @@ bool resolveImod()
     }
     g_fx.imad = RE::TESForm::LookupByID(g_config.fallbackImod);
     std::snprintf(line, sizeof(line),
-                  "[fx] PD_UnderwaterImod not found (PlayerDiving.esm not loaded?); darkness-only fallback %08X: %s",
+                  "[fx] PD_UnderwaterImod not found (SeaField.esm not loaded?); darkness-only fallback %08X: %s",
                   g_config.fallbackImod, g_fx.imad ? "ok" : "missing too");
     g_logger->warn(line);
     return g_fx.imad != nullptr;

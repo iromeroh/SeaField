@@ -1,4 +1,4 @@
-"""Build build/PlayerDiving - Main.ba2 (GNRL, uncompressed) from the Aquatic Rebreather NIF & .mesh files.
+"""Build build/SeaField - Main.ba2 (GNRL, uncompressed) from the Aquatic Rebreather NIF & .mesh files.
 
 Uses Bethesda's Archive2.exe (-format=General -compression=None) so .mesh and .nif files load reliably in Starfield
 (Starfield requires uncompressed GNRL entries for .mesh geometry buffers), then verifies every entry byte-for-byte
@@ -21,7 +21,7 @@ from pyfield.assets.ba2 import Archive  # noqa: E402
 GAME = Path(json.loads((ROOT / 'config' / 'paths.json').read_text(encoding='utf-8'))['game_root'])
 ARCHIVE2 = GAME / 'Tools' / 'Archive2' / 'Archive2.exe'
 BREATHER_DATA = ROOT / 'build' / 'breather' / 'Data'
-OUT_BA2 = ROOT / 'build' / 'PlayerDiving - Main.ba2'
+OUT_BA2 = ROOT / 'build' / 'SeaField - Main.ba2'
 
 EXPECTED_REL = sorted(
     [f'meshes/playerdiving/pd_breather_{v}.nif' for v in ('m', 'f', 'go')]

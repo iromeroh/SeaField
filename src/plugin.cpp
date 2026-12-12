@@ -265,7 +265,7 @@ void applyBenthosKey(const std::string& key, const std::string& value)
 
 void applyIniConfig()
 {
-    const std::filesystem::path iniPath = std::filesystem::path("Data") / "SFSE" / "Plugins" / "PlayerDiving.ini";
+    const std::filesystem::path iniPath = std::filesystem::path("Data") / "SFSE" / "Plugins" / "SeaField.ini";
     std::ifstream stream(iniPath);
     if (!stream.is_open()) {
         g_logger.info("Config not found at " + iniPath.string() + ", using defaults.");
@@ -310,7 +310,7 @@ extern "C"
 __declspec(dllexport) SFSEPluginVersionData SFSEPlugin_Version = {
     SFSEPluginVersionData::kVersion,
     1,
-    "PlayerDiving",
+    "SeaField",
     "comespm",
     SFSEPluginVersionData::kAddressIndependence_AddressLibraryV2,
     SFSEPluginVersionData::kStructureIndependence_NoStructs,
@@ -328,9 +328,9 @@ extern "C" __declspec(dllexport) bool SFSEPlugin_Load(const SFSEInterface* sfse)
             return false;
         }
         applyIniConfig();
-        g_logger.info("PlayerDiving load start.");
+        g_logger.info("SeaField load start.");
         if (!SwimHook::install(g_logger, g_config)) {
-            g_logger.error("PlayerDiving: swim hooks not installed; vanilla swimming unchanged.");
+            g_logger.error("SeaField: swim hooks not installed; vanilla swimming unchanged.");
             return true;
         }
         CameraHook::install(sfse, g_logger);
@@ -351,7 +351,7 @@ extern "C" __declspec(dllexport) bool SFSEPlugin_Load(const SFSEInterface* sfse)
                 }
             });
         }
-        g_logger.info(std::string("PlayerDiving loaded (dive control ") + (g_config.enabled ? "on" : "off") +
+        g_logger.info(std::string("SeaField loaded (dive control ") + (g_config.enabled ? "on" : "off") +
                       ", diagnostics " + (g_config.diagnostics ? "on" : "off") + ").");
         return true;
     } catch (const std::exception& ex) {

@@ -1,4 +1,4 @@
-LIBRARY PlayerDiving
+LIBRARY SeaField
 
 EXPORTS
     SFSEPlugin_Load

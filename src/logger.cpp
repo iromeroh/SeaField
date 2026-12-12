@@ -13,7 +13,7 @@ namespace
 {
 std::filesystem::path fallbackLogPath()
 {
-    return std::filesystem::path("Data") / "SFSE" / "Plugins" / "PlayerDiving.log";
+    return std::filesystem::path("Data") / "SFSE" / "Plugins" / "SeaField.log";
 }
 
 std::string toLowerAscii(std::string value)
@@ -130,7 +130,7 @@ std::filesystem::path Logger::resolveLogPath() const
     const std::filesystem::path base(documentsRaw);
     CoTaskMemFree(documentsRaw);
 
-    return base / "My Games" / "Starfield" / "SFSE" / "Logs" / "PlayerDiving.log";
+    return base / "My Games" / "Starfield" / "SFSE" / "Logs" / "SeaField.log";
 }
 
 std::string Logger::timestamp()
