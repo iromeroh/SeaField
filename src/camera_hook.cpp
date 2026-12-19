@@ -1,5 +1,6 @@
 #include "camera_hook.h"
 
+#include "dry_volumes.h"
 #include "swim_hook.h"
 
 #include <cstdint>
@@ -26,7 +27,7 @@ std::uint64_t hookedGetWaterHeight(void* cell, const float* pos, float* outHeigh
                                    std::uint8_t a6, std::uint8_t a7, void* spare)
 {
     const std::uint64_t result = g_original(cell, pos, outHeight, outWater, a5, a6, a7, spare);
-    if (outHeight && SwimHook::isDiving()) {
+    if (outHeight && (SwimHook::isDiving() || (pos && DryVolumes::contains(pos, 1.5f)))) {
         *outHeight = -10000.0f;   // camZ = max(waterZ + 0.075, camZ) keeps camZ
     }
     return result;

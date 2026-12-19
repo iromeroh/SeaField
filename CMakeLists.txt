@@ -31,7 +31,9 @@ set(PLUGIN_SOURCES
     src/camera_hook.cpp
     src/commonlib_rex_log.cpp
     src/benthos.cpp
+    src/bubbles.cpp
     src/drifters.cpp
+    src/dry_volumes.cpp
     src/fauna.cpp
     src/planet_life.cpp
     src/logger.cpp

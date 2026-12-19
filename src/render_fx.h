@@ -59,6 +59,10 @@ struct WaterView
     std::uint32_t planet{ 0 };   // the planet's form ID: seeds its endemic species (life_common.h)
     float player[3]{};           // the player character's position (feet), world
     bool playerOk{ false };
+    float playerHead[3]{};       // the player character's head (C_Head bone or fallback), world
+    bool playerHeadOk{ false };
+    bool firstPerson{ false };   // camera is in first person
+    bool dryInterior{ false };   // camera is inside a submerged dry hab (mask interior, show water beyond glass)
     bool helmetLight{ false };   // the player's helmet light is on (lights our creatures, render_fx.cpp)
     int causticsMode{ 0 };       // live (Numpad .): 0 as configured, 1 without shadows, 2 off
 };

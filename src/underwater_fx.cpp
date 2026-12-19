@@ -1,5 +1,6 @@
 #include "underwater_fx.h"
 
+#include "dry_volumes.h"
 #include "fauna.h"
 #include "planet_life.h"
 #include "render_fx.h"
@@ -85,7 +86,8 @@ struct FxState
     int causticsMode{ 0 };         // Numpad .: 0 as configured, 1 without shadows, 2 off
     bool resolved{ false };
     void* instance{ nullptr };     // we hold one reference
-    float presence{ 0.0f };        // 0..1 fade in/out across the surface
+    float presence{ 0.0f };        // 0..1 fade in/out for whole-screen IMAD (off inside dry habs)
+    float shaderPresence{ 0.0f };  // 0..1 fade in/out for 3D shader (stays on inside submerged dry habs for domes)
     std::uint32_t waterId{ 0xFFFFFFFF };
     WaterProfile profile{};
     ULONGLONG lastFrame{ 0 };
@@ -586,10 +588,141 @@ std::atomic<float> g_waterZ{ 0.0f };   // water surface height (world z), from t
 // --- automatic underwater systems (main thread): PD_HelmetAir added once per session. (The sun-aimed caustic light
 // that lived here was removed on 2026-11-16; recipe in docs/CAUSTICS_LIGHT.md, code at git tag caustics-light.) ---
 bool g_helmetAirAdded = false;
+bool g_precipDetached = false;
+
+// Visual rain/snow/dust precipitation is driven by Sky (+0x178 Precipitation) -> activeEffect (+0x10
+// ModelReferenceEffect). Its NIF (WeatherPrecipitation_Origin.nif, +0x128 artObject3D) is just an empty origin node;
+// the actual particles are BGSEffectSequenceComponent / ParticleSystem_Component attached to the player by
+// ModelReferenceEffect::Attach (ID 96735, 0x14176E930) and torn down by ModelReferenceEffect::Detach (ID 96736,
+// 0x14176FAA0) — the exact pair UpdatePosition uses when switching between 1st and 3rd person. Detaching while the
+// camera is submerged stops all precipitation emitters immediately (and re-detaches automatically if a 1st <-> 3rd
+// person camera switch re-attaches them); re-attaching on surfacing restarts them cleanly while leaving
+// Precipitation::wetnessAmount (+0x3C) untouched so water-surface rain ripples keep working.
+using ModelEffectDetachFn = void (*)(void* effect, bool keepResources);
+using ModelEffectAttachFn = bool (*)(void* effect);
+
+constexpr std::size_t kSkyPrecipOffset = 0x178;
+constexpr std::size_t kPrecipEffectOffset = 0x10;
+constexpr std::size_t kEffect3DOffset = 0x128;
+constexpr std::size_t kEffectFlagsOffset = 0x130;
+constexpr std::size_t kNiParentOffset = 0x38;
+constexpr std::uint32_t kEffectAttachedAndInit = 0x11;   // bit 0 = attached, bit 4 = initialized
+
+struct PrecipEffectState
+{
+    void* precip{ nullptr };
+    void* effect{ nullptr };
+    void* node{ nullptr };
+    void* parent{ nullptr };
+    std::uint32_t effectFlags{ 0 };
+};
+
+PrecipEffectState readPrecipEffect(void* sky)
+{
+    PrecipEffectState s;
+    if (!sky) return s;
+    __try {
+        s.precip = *reinterpret_cast<void* const*>(static_cast<const std::uint8_t*>(sky) + kSkyPrecipOffset);
+        if (!s.precip) return s;
+        s.effect = *reinterpret_cast<void* const*>(static_cast<const std::uint8_t*>(s.precip) + kPrecipEffectOffset);
+        if (!s.effect) return s;
+        s.effectFlags = *reinterpret_cast<const std::uint32_t*>(
+            static_cast<const std::uint8_t*>(s.effect) + kEffectFlagsOffset);
+        s.node = *reinterpret_cast<void* const*>(static_cast<const std::uint8_t*>(s.effect) + kEffect3DOffset);
+        if (s.node) {
+            s.parent = *reinterpret_cast<void* const*>(static_cast<const std::uint8_t*>(s.node) + kNiParentOffset);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        s = {};
+    }
+    return s;
+}
+
+bool callEffectDetach(ModelEffectDetachFn fn, void* effect)
+{
+    if (!fn || !effect) return false;
+    __try {
+        fn(effect, true);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool callEffectAttach(ModelEffectAttachFn fn, void* effect)
+{
+    if (!fn || !effect) return false;
+    __try {
+        return fn(effect);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void syncUnderwaterRain(bool under)
+{
+    static ModelEffectDetachFn detachFn = nullptr;
+    static ModelEffectAttachFn attachFn = nullptr;
+    static bool resolved = false;
+    static bool loggedFirst = false;
+
+    if (!resolved) {
+        resolved = true;
+        try {
+            detachFn = reinterpret_cast<ModelEffectDetachFn>(REL::Relocation<std::uintptr_t>{ REL::ID(96736) }.address());
+            attachFn = reinterpret_cast<ModelEffectAttachFn>(REL::Relocation<std::uintptr_t>{ REL::ID(96735) }.address());
+        } catch (...) {
+            g_logger->warn("[fx] precipitation attach/detach unavailable (Address Library IDs 96735/96736)");
+            detachFn = nullptr;
+            attachFn = nullptr;
+        }
+    }
+    if (!detachFn || !attachFn) return;
+
+    if (under) {
+        const PrecipEffectState s = readPrecipEffect(currentSky());
+        // Detach whenever precipitation is live and attached (also catches 1st <-> 3rd person re-attach and new storms).
+        if (s.effect && s.node && s.parent && (s.effectFlags & kEffectAttachedAndInit) == kEffectAttachedAndInit) {
+            if (callEffectDetach(detachFn, s.effect)) {
+                g_precipDetached = true;
+                if (!loggedFirst || g_config.diagnostics) {
+                    loggedFirst = true;
+                    char line[200];
+                    std::snprintf(line, sizeof(line),
+                                  "[fx] underwater rain detached: precip=%p effect=%p flags=%X",
+                                  s.precip, s.effect, s.effectFlags);
+                    g_logger->info(line);
+                }
+            }
+        }
+    } else if (g_precipDetached) {
+        const PrecipEffectState s = readPrecipEffect(currentSky());
+        bool restored = false;
+        if (s.effect && s.node && !s.parent && (s.effectFlags & kEffectAttachedAndInit) == kEffectAttachedAndInit) {
+            restored = callEffectAttach(attachFn, s.effect);
+        }
+        g_precipDetached = false;
+        if (g_config.diagnostics) {
+            char line[192];
+            std::snprintf(line, sizeof(line), "[fx] underwater rain restored: effect=%p attached=%d",
+                          s.effect, restored ? 1 : 0);
+            g_logger->info(line);
+        }
+    }
+}
+
+void* g_headCacheRoot = nullptr;
+void* g_headCacheNode = nullptr;
+ULONGLONG g_headCacheRetryTick = 0;
 
 void resetUnderwaterState()
 {
+    syncUnderwaterRain(false);
+    DryVolumes::onGameLoad();
     g_helmetAirAdded = false;
+    g_headCacheRoot = nullptr;
+    g_headCacheNode = nullptr;
+    g_headCacheRetryTick = 0;
 }
 
 void pollUnderwaterSystems(bool swimming)
@@ -644,7 +777,7 @@ bool cameraAndCell(float pos[4], void*& cell)
     }
 }
 
-bool directCameraDepth(float& depth, float& waterZ)
+bool directCameraDepth(float& depth, float& waterZ, float camPosOut[3])
 {
     static GetWaterHeightFn fn = nullptr;
     static bool failed = false;
@@ -660,7 +793,11 @@ bool directCameraDepth(float& depth, float& waterZ)
     float pos[4];
     void* cell = nullptr;
     if (!cameraAndCell(pos, cell)) return false;
+    camPosOut[0] = pos[0];
+    camPosOut[1] = pos[1];
+    camPosOut[2] = pos[2];
     void* water = nullptr;
+    DryVolumes::ScopedBypass bypass;   // read true ocean height even when camera is inside a submerged dry hab
     if (!callWaterHeight(fn, cell, pos, waterZ, water)) return false;
     depth = waterZ - pos[2];
     if (water) g_directWaterId = formIdOf(water);
@@ -924,6 +1061,181 @@ bool playerPosition(float out[3])
     }
 }
 
+bool cameraIsFirstPerson()
+{
+    __try {
+        auto* camera = RE::PlayerCamera::GetSingleton();
+        return camera && camera->IsInFirstPerson();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void* playerData3DLocked()
+{
+    auto* player = RE::PlayerCharacter::GetSingleton();
+    if (!player) return nullptr;
+    auto guard = player->loadedData.LockRead();
+    const RE::LOADED_REF_DATA* data = *guard;
+    return data ? data->data3D.get() : nullptr;
+}
+
+void* playerData3D()
+{
+    __try {
+        return playerData3DLocked();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+bool asciiEqualNoCase(const char* a, std::uint32_t aLen, const char* b)
+{
+    std::uint32_t i = 0;
+    for (; i < aLen && b[i] != '\0'; ++i) {
+        unsigned char ca = static_cast<unsigned char>(a[i]);
+        unsigned char cb = static_cast<unsigned char>(b[i]);
+        if (ca >= 'A' && ca <= 'Z') ca += 'a' - 'A';
+        if (cb >= 'A' && cb <= 'Z') cb += 'a' - 'A';
+        if (ca != cb) return false;
+    }
+    return i == aLen && b[i] == '\0';
+}
+
+// Walk the player's 3D NiNode hierarchy (verified 1.16.244 layout: children BSTArray {size, cap, ptr} at +0x168,
+// NiObjectNET::name BSStringPool::Entry* at +0x10, NiAVObject::world.translate at +0x80 + 0x30) with zero virtual
+// calls to find the C_Head bone for third-person breath bubble emission.
+void* findHeadNodeRaw(void* root, const std::uintptr_t* nodeVtables, int vtableCount)
+{
+    __try {
+        if (!root) return nullptr;
+        void* queue[256]{};
+        int head = 0, tail = 0;
+        queue[tail++] = root;
+        void* fallback = nullptr;
+        while (head < tail) {
+            auto* node = static_cast<const std::uint8_t*>(queue[head++]);
+            if (!node) continue;
+            // Read BSFixedString name at +0x10 (BSStringPool::Entry*)
+            const auto* entry = *reinterpret_cast<const std::uint8_t* const*>(node + 0x10);
+            for (int hops = 0; entry && hops < 4 && (entry[0x14] & 2u); ++hops) {
+                entry = *reinterpret_cast<const std::uint8_t* const*>(entry + 0x08);
+            }
+            if (entry) {
+                const std::uint32_t len = *reinterpret_cast<const std::uint32_t*>(entry + 0x08);
+                if (len > 0 && len < 64) {
+                    const char* s = reinterpret_cast<const char*>(entry + 0x18);
+                    if (asciiEqualNoCase(s, len, "C_Head")) {
+                        return const_cast<std::uint8_t*>(node);
+                    }
+                    if (!fallback && (asciiEqualNoCase(s, len, "Head") || asciiEqualNoCase(s, len, "NPC Head") ||
+                                      asciiEqualNoCase(s, len, "C_Neck1"))) {
+                        fallback = const_cast<std::uint8_t*>(node);
+                    }
+                }
+            }
+            // Only expand children if this object's vtable is a known NiNode subclass
+            const std::uintptr_t vt = *reinterpret_cast<const std::uintptr_t*>(node);
+            bool isNode = false;
+            for (int v = 0; v < vtableCount; ++v) {
+                if (vt == nodeVtables[v]) {
+                    isNode = true;
+                    break;
+                }
+            }
+            if (!isNode) continue;
+            const std::uint32_t size = *reinterpret_cast<const std::uint32_t*>(node + 0x168);
+            const std::uint32_t cap = *reinterpret_cast<const std::uint32_t*>(node + 0x16C);
+            void* const* arr = *reinterpret_cast<void* const* const*>(node + 0x170);
+            if (!arr || size == 0 || size > cap || size > 256) continue;
+            for (std::uint32_t i = 0; i < size && tail < 256; ++i) {
+                if (arr[i]) queue[tail++] = arr[i];
+            }
+        }
+        return fallback;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+bool readNodeWorldPos(void* node, float out[3])
+{
+    __try {
+        if (!node) return false;
+        const float* t = reinterpret_cast<const float*>(static_cast<const std::uint8_t*>(node) + 0x80 + 0x30);
+        if (!std::isfinite(t[0]) || !std::isfinite(t[1]) || !std::isfinite(t[2])) return false;
+        out[0] = t[0];
+        out[1] = t[1];
+        out[2] = t[2];
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool playerHeadPosition(float out[3], const float feet[3], bool feetOk)
+{
+    static std::uintptr_t vtables[4]{};
+    static int vtableCount = 0;
+    static bool resolved = false;
+    if (!resolved) {
+        resolved = true;
+        const std::uint64_t ids[4] = { 497979, 472039, 472072, 427178 };   // NiNode, BSFadeNode, BSNiNode, BSFaceGenNiNode
+        for (std::uint64_t id : ids) {
+            try {
+                const auto a = REL::Relocation<std::uintptr_t>{ REL::ID(id) }.address();
+                if (a) vtables[vtableCount++] = a;
+            } catch (...) {
+            }
+        }
+    }
+    void* root = vtableCount > 0 ? playerData3D() : nullptr;
+    if (root) {
+        if (root != g_headCacheRoot) {
+            g_headCacheRoot = root;
+            g_headCacheNode = nullptr;
+            g_headCacheRetryTick = 0;
+        }
+        const ULONGLONG now = GetTickCount64();
+        if (!g_headCacheNode && now >= g_headCacheRetryTick) {
+            g_headCacheNode = findHeadNodeRaw(root, vtables, vtableCount);
+            if (!g_headCacheNode) {
+                g_headCacheRetryTick = now + 1000;
+            } else if (g_config.diagnostics) {
+                char line[128];
+                std::snprintf(line, sizeof(line), "[bubbles] player head bone located at %p (root %p)",
+                              g_headCacheNode, root);
+                g_logger->info(line);
+            }
+        }
+        float p[3]{};
+        if (g_headCacheNode && readNodeWorldPos(g_headCacheNode, p)) {
+            bool sane = true;
+            if (feetOk) {
+                const float dx = p[0] - feet[0], dy = p[1] - feet[1], dz = p[2] - feet[2];
+                if (dx * dx + dy * dy + dz * dz > 12.25f) {   // > 3.5 m from player root: stale bone
+                    sane = false;
+                    g_headCacheNode = nullptr;
+                    g_headCacheRetryTick = GetTickCount64() + 500;
+                }
+            }
+            if (sane) {
+                out[0] = p[0];
+                out[1] = p[1];
+                out[2] = p[2];
+                return true;
+            }
+        }
+    }
+    if (feetOk) {
+        out[0] = feet[0];
+        out[1] = feet[1];
+        out[2] = feet[2] + 1.48f;
+        return true;
+    }
+    return false;
+}
+
 // The helmet light / headlamp: Starfield's authoritative player light toggle is the global bool at Address Library
 // ID 897022 (0x145ED40C7 on 1.16.244, toggled by PlayerCharacter::ToggleHelmetLight ID 102919 and read by
 // SetHelmetLight ID 102922). It stays accurate whether the player wears a spacesuit helmet, wears the Aquatic
@@ -1003,13 +1315,16 @@ bool helmetLightOn()
 }
 
 // Water shader state for the render thread (render_fx.h).
-void publishWaterView(float depth)
+void publishWaterView(float depth, bool dryInterior)
 {
     const WaterProfile& wp = g_fx.profile;
     RenderFx::WaterView v;
-    v.strength = g_fx.presence;
+    v.strength = g_fx.shaderPresence;
     v.cameraDepth = (std::max)(0.0f, depth);
     v.playerOk = playerPosition(v.player);   // seabed samples must not land on the diver (render_fx.cpp)
+    v.firstPerson = cameraIsFirstPerson();
+    v.dryInterior = dryInterior;
+    v.playerHeadOk = v.strength > 0.0f && playerHeadPosition(v.playerHead, v.player, v.playerOk);
     v.helmetLight = v.strength > 0.0f && helmetLightOn();
 
     float L[3];
@@ -1072,15 +1387,24 @@ void frame()
     const float dt = g_fx.lastFrame ? (std::min)(0.1f, (now - g_fx.lastFrame) / 1000.0f) : 0.016f;
     g_fx.lastFrame = now;
 
+    // Periodically scan attached cells for sealed outpost hab interiors (dry volumes).
+    float pPos[3]{};
+    const bool pOk = playerPosition(pPos);
+    DryVolumes::update(pPos, pOk);
+
     // Underwater only while the swim step keeps reporting (it stops when the player leaves the water).
     const bool fresh = now - g_cameraDepthTick.load(std::memory_order_relaxed) < 1000;
     float depth = fresh ? g_cameraDepth.load(std::memory_order_relaxed) : -1.0f;
-    float directDepth = 0.0f, directWaterZ = 0.0f;
-    if (directCameraDepth(directDepth, directWaterZ)) {   // also before the game counts the player as swimming
+    float directDepth = 0.0f, directWaterZ = 0.0f, camPos[3]{};
+    const bool haveCam = directCameraDepth(directDepth, directWaterZ, camPos);
+    if (haveCam) {   // also before the game counts the player as swimming, and inside submerged dry habs
         depth = directDepth;
         g_waterZ.store(directWaterZ, std::memory_order_relaxed);
     }
-    const bool under = depth > g_config.startDepth;
+    const bool belowSurface = depth > g_config.startDepth;
+    const bool camDry = belowSurface && haveCam && DryVolumes::contains(camPos, 0.25f);
+    const bool under = belowSurface && !camDry;
+    syncUnderwaterRain(belowSurface);
 
     if (g_config.waterProbe) {
         pollSunProbe();   // works anywhere, also out of water
@@ -1089,21 +1413,16 @@ void frame()
 
     const float step = g_config.fadePerSecond * dt;
     g_fx.presence = under ? (std::min)(1.0f, g_fx.presence + step) : (std::max)(0.0f, g_fx.presence - step);
-    publishWaterView(depth);
-    if (g_fx.presence <= 0.0f && !g_fx.instance) {
-        return;   // out of water, nothing alive: two atomic loads per frame
-    }
-    if (!resolveImod()) {
-        return;
-    }
-
-    if (under && now - g_fx.lastWaterCheck > 500) {
+    g_fx.shaderPresence =
+        belowSurface ? (std::min)(1.0f, g_fx.shaderPresence + step) : (std::max)(0.0f, g_fx.shaderPresence - step);
+    publishWaterView(depth, camDry);
+    if (belowSurface && now - g_fx.lastWaterCheck > 500) {
         g_fx.lastWaterCheck = now;
-        if (g_config.waterProbe) {
+        if (g_config.waterProbe && under) {
             probeWater(currentWaterForm());
         }
         std::uint32_t id = currentWaterFormId();
-        if (!id) id = g_directWaterId;   // not swimming yet: the water at the camera
+        if (!id) id = g_directWaterId;   // not swimming yet (or inside a dry hab): the ocean water at the camera
         if (id != g_fx.waterId) {
             g_fx.waterId = id;
             g_fx.profile = profileFor(id);
@@ -1115,6 +1434,12 @@ void frame()
                 g_logger->info(line);
             }
         }
+    }
+    if (g_fx.presence <= 0.0f && !g_fx.instance) {
+        return;   // dry or out of water, IMAD inactive
+    }
+    if (!resolveImod()) {
+        return;
     }
 
     {

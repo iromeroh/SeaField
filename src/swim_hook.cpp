@@ -3,6 +3,7 @@
 
 #include "RE/A/AIProcess.h"
 #include "RE/A/Actor.h"
+#include "RE/B/BSInputEventUser.h"
 #include "RE/IDs_VTABLE.h"
 #include "RE/P/PlayerCamera.h"
 #include "RE/P/PlayerCharacter.h"
@@ -33,14 +34,125 @@ constexpr std::size_t kPlayerRules = 0x3E8;   // int32, 1 = player float rules (
 constexpr std::size_t kGetPositionSlot = 0x238 / sizeof(void*);   // vfunc: (out float[4], int 0)
 
 constexpr std::size_t kSimulateSlot = 8;   // bhkCharacterState vfunc: physics step (this, controller)
+constexpr std::size_t kProcessInputSlot = 1;   // BSInputEventReceiver::PerformInputProcessing
 
 using Simulate = std::uintptr_t (*)(void* state, void* controller, void* a3, void* a4);
 using GetPosition = void* (*)(void* controller, float* out, int flags);
+using ProcessInput = void (*)(void* receiver, const RE::InputEvent* queueHead);
 
 Logger* g_logger = nullptr;
 DiveConfig g_config;
 Simulate g_origSwim = nullptr;
 Simulate g_origFloat = nullptr;
+Simulate g_origInAir = nullptr;
+Simulate g_origJump = nullptr;
+Simulate g_origOnGround = nullptr;
+ProcessInput g_origInput = nullptr;
+
+// Falling speed tracked before entering water (physics thread).
+std::atomic<float> g_airDownSpeed{ 0.0f };
+std::atomic<ULONGLONG> g_airTick{ 0 };
+std::atomic<bool> g_leftSwim{ false };
+
+// Gamepad button state updated on the main thread from PlayerControls::Manager::PerformInputProcessing,
+// read on the physics thread in inputVerticalSpeed. Supports all controllers Starfield supports
+// (Xbox/XInput, DualShock 4, DualSense, Switch Pro, Steam Deck, Steam Input).
+std::atomic<std::uint32_t> g_padHeld{ 0 };
+std::atomic<ULONGLONG> g_padLastTick{ 0 };
+
+// Map Starfield gamepad idCode (0x0001..0x8000 buttons, 0x0009 LT, 0x000A RT) to a single bit in g_padHeld.
+std::uint32_t padBitForCode(int idCode)
+{
+    if (idCode == 0x0009) return 1u << 16;   // LT / L2
+    if (idCode == 0x000A) return 1u << 17;   // RT / R2
+    if (idCode > 0 && idCode <= 0x8000 && (idCode & (idCode - 1)) == 0) {
+        return static_cast<std::uint32_t>(idCode);
+    }
+    return 0;
+}
+
+struct PadLogEvent
+{
+    int idCode = 0;
+    float value = 0.0f;
+    bool mapped = false;
+    char userEvent[48]{};
+};
+
+int readInputQueue(const RE::InputEvent* head, PadLogEvent* logs, int maxLogs)
+{
+    int logCount = 0;
+    __try {
+        int guard = 0;
+        for (const RE::InputEvent* e = head; e && guard < 128; e = e->next, ++guard) {
+            if (e->deviceType != RE::InputEvent::DeviceType::kGamepad ||
+                e->eventType != RE::InputEvent::EventType::kButton) {
+                continue;
+            }
+            const auto* b = static_cast<const RE::ButtonEvent*>(e);
+            const std::uint32_t bit = padBitForCode(b->idCode);
+            const bool down = b->value > 0.25f;
+            const bool up = b->value <= 0.05f;
+            bool record = false;
+            if (bit != 0) {
+                if (down) {
+                    const std::uint32_t before = g_padHeld.fetch_or(bit, std::memory_order_relaxed);
+                    record = g_config.diagnostics && (before & bit) == 0;
+                } else if (up) {
+                    g_padHeld.fetch_and(~bit, std::memory_order_relaxed);
+                }
+            } else if (g_config.diagnostics && down && b->heldDownSecs == 0.0f) {
+                record = true;
+            }
+            if (record && logCount < maxLogs) {
+                PadLogEvent& ev = logs[logCount++];
+                ev.idCode = b->idCode;
+                ev.value = b->value;
+                ev.mapped = bit != 0;
+                const char* ue = b->strUserEvent.c_str();
+                if (ue) {
+                    std::snprintf(ev.userEvent, sizeof(ev.userEvent), "%s", ue);
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return logCount;
+}
+
+void scanInputQueue(const RE::InputEvent* head)
+{
+    const ULONGLONG now = GetTickCount64();
+    const ULONGLONG prev = g_padLastTick.exchange(now, std::memory_order_relaxed);
+    if (prev != 0 && now - prev > 300) {
+        // PlayerControls paused (e.g. a menu was opened): clear any button that may have been released there.
+        g_padHeld.store(0, std::memory_order_relaxed);
+    }
+    PadLogEvent logs[8]{};
+    const int n = readInputQueue(head, logs, 8);
+    if (n > 0 && g_logger) {
+        for (int i = 0; i < n; ++i) {
+            char line[160];
+            std::snprintf(line, sizeof(line), "[pad] %s id=0x%04X val=%.2f event='%s'",
+                          logs[i].mapped ? "down" : "unmapped", logs[i].idCode, logs[i].value, logs[i].userEvent);
+            g_logger->info(line);
+        }
+    }
+}
+
+void hookProcessInput(void* receiver, const RE::InputEvent* queueHead)
+{
+    if (queueHead) {
+        scanInputQueue(queueHead);
+    } else {
+        const ULONGLONG now = GetTickCount64();
+        const ULONGLONG prev = g_padLastTick.exchange(now, std::memory_order_relaxed);
+        if (prev != 0 && now - prev > 300) {
+            g_padHeld.store(0, std::memory_order_relaxed);
+        }
+    }
+    g_origInput(receiver, queueHead);
+}
 
 struct Sample
 {
@@ -98,12 +210,12 @@ bool readCamera(CameraInfo& c)
     }
 }
 
-// Bethesda pitch sign: positive looks down. Which matrix axis is "forward" is checked by the P0 log
-// (fwdCol/fwdRow); INI pitch_axis picks it.
-float cameraPitch(const CameraInfo& c, int axis)
+// Bethesda pitch sign: positive looks down. NiAVObject::world.rotate is stored row-major (row 1 = camera forward),
+// so row 1's Z component (rot[1][2]) is always sin(elevation) regardless of yaw. (Reading column 1 = rot[2][1]
+// gave Up.y, which flipped sign when facing north.)
+float cameraPitch(const CameraInfo& c, int)
 {
-    const float fz = axis == 0 ? c.rot[2][1] : c.rot[1][2];
-    return -std::asin(std::clamp(fz, -1.0f, 1.0f));
+    return -std::asin(std::clamp(c.rot[1][2], -1.0f, 1.0f));
 }
 
 bool playerRefZ(float& z)
@@ -151,6 +263,16 @@ bool readSample(void* ctrl, Sample& s)
     }
 }
 
+bool readVerticalVelocity(void* ctrl, float& vz)
+{
+    __try {
+        vz = field<float>(ctrl, kVelocity + 8);
+        return std::isfinite(vz);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 bool writeVerticalVelocity(void* ctrl, float vz)
 {
     __try {
@@ -188,11 +310,24 @@ bool keyDown(int vk)
     return vk > 0 && (GetAsyncKeyState(vk) & 0x8000) != 0;
 }
 
+bool padDown(int idCode)
+{
+    const std::uint32_t bit = padBitForCode(idCode);
+    if (bit == 0) {
+        return false;
+    }
+    if (GetTickCount64() - g_padLastTick.load(std::memory_order_relaxed) > 500) {
+        return false;
+    }
+    return (g_padHeld.load(std::memory_order_relaxed) & bit) != 0;
+}
+
 // --- dive state (touched only from the player's swim step) ---
 
 struct DiveState
 {
     bool diving{ false };
+    bool plunging{ false };      // coasting downward from a jump/fall into water
     float vz{ 0.0f };            // our vertical speed last step
     ULONGLONG lastLog{ 0 };
     ULONGLONG lastStep{ 0 };
@@ -234,16 +369,16 @@ float inputVerticalSpeed(const Sample& before, float pitch, bool focus)
     if (cameraIsFree()) {
         return std::nanf("");   // a free camera (FreeCameraSFSE, vanilla tfc) owns the keys meanwhile
     }
-    if (focus && keyDown(c.diveKey)) {
+    if (focus && (keyDown(c.diveKey) || padDown(c.diveButton))) {
         return -c.diveSpeed;
     }
-    if (focus && keyDown(c.riseKey)) {
+    if (focus && (keyDown(c.riseKey) || padDown(c.riseButton))) {
         return c.riseSpeed;
     }
     if (c.pitchSteering) {
         const float horizontal = std::sqrt(before.vel[0] * before.vel[0] + before.vel[1] * before.vel[1]);
         const float deadzone = c.pitchDeadzoneDeg / 57.29578f;
-        if (horizontal > 0.5f && std::fabs(pitch) > deadzone) {
+        if (horizontal > 0.35f && std::fabs(pitch) > deadzone) {
             // Bethesda pitch: positive looks down.
             const float speed = (std::min)(horizontal, pitch > 0 ? c.diveSpeed : c.riseSpeed);
             return -std::sin(pitch) * speed;
@@ -272,13 +407,39 @@ void playerSwimStep(void* ctrl, const Sample& before)
     const float depth = after.waterZ - after.pos[2];
 
     const ULONGLONG now = GetTickCount64();
-    if (now - g_dive.lastStep > 1000) {
-        // A fresh swim session: just entered the water, loaded a save, or back from a menu/inventory (the game
-        // pauses swim steps). Still below the float line = still diving, so the third-person camera clamp stays
-        // lifted (2026-11-26: menus sent the camera to the surface).
+    const bool leftWater = g_leftSwim.exchange(false, std::memory_order_relaxed);
+    const bool longGap = now - g_dive.lastStep > 1000;
+    const bool freshEntry = longGap || leftWater || (now - g_dive.lastStep > 150);
+    if (freshEntry) {
+        // A fresh swim session: jumped/walked into water, loaded a save, or back from a menu/inventory.
         g_dive.diving = g_config.enabled && depth > floatDepth + g_config.takeOverMargin;
+        g_dive.plunging = false;
         g_dive.vz = 0.0f;
-        if (g_config.diagnostics) {
+
+        float entrySpeed = 0.0f;
+        const ULONGLONG airTick = g_airTick.exchange(0, std::memory_order_relaxed);
+        const float airDown = g_airDownSpeed.exchange(0.0f, std::memory_order_relaxed);
+        if (airTick != 0 && now - airTick <= 600) {
+            entrySpeed = airDown;
+        }
+        if (before.vel[2] < 0.0f && -before.vel[2] > entrySpeed) {
+            entrySpeed = -before.vel[2];
+        }
+        // Jumping/falling into water carries the diver below the surface proportionally to landing speed.
+        constexpr float kPlungeMinSpeed = 2.5f;   // m/s: ignore walking into water from a beach
+        if (g_config.enabled && g_config.plunge > 0.0f && entrySpeed >= kPlungeMinSpeed &&
+            depth < floatDepth + 1.2f) {
+            const float v0 = (std::min)(entrySpeed * 0.65f * g_config.plunge, 12.0f);
+            g_dive.diving = true;
+            g_dive.plunging = true;
+            g_dive.vz = -v0;
+            if (g_config.diagnostics) {
+                char line[128];
+                std::snprintf(line, sizeof(line), "[plunge] impact=%.2f m/s (depth %.2f) -> initial vz=%.2f m/s",
+                              entrySpeed, depth, g_dive.vz);
+                g_logger->info(line);
+            }
+        } else if (longGap && g_config.diagnostics) {
             char line[96];
             std::snprintf(line, sizeof(line), "Player entered the swimming state (depth %.2f, diving %d).", depth,
                           g_dive.diving ? 1 : 0);
@@ -296,7 +457,32 @@ void playerSwimStep(void* ctrl, const Sample& before)
             g_dive.diving = true;
             g_dive.vz = after.vel[2];
         }
-        if (g_dive.diving) {
+        if (g_dive.plunging) {
+            // Stop plunging if Havok halted us on a shallow seabed (only check after the first plunge step
+            // has actually written vz into Havok) or if the player actively steers upward.
+            const bool hitFloor = !freshEntry && before.vel[2] > g_dive.vz + 1.5f && before.vel[2] >= -0.25f;
+            if (hitFloor) {
+                g_dive.vz = (std::max)(g_dive.vz, before.vel[2]);
+                g_dive.plunging = false;
+            } else if (std::isfinite(input) && input > 0.0f) {
+                g_dive.plunging = false;
+            } else {
+                // Quadratic water drag + buoyancy decelerates the plunge smoothly to a stop.
+                const float drag = 2.6f + 0.22f * g_dive.vz * g_dive.vz;
+                g_dive.vz += drag * dt;
+                if (std::isfinite(input) && input < 0.0f && g_dive.vz > input) {
+                    g_dive.vz = input;
+                    g_dive.plunging = false;
+                } else if (g_dive.vz >= 0.0f) {
+                    g_dive.vz = 0.0f;
+                    g_dive.plunging = false;
+                }
+                wanted = g_dive.vz;
+                writeVerticalVelocity(ctrl, g_dive.vz);
+                after.vel[2] = g_dive.vz;
+            }
+        }
+        if (g_dive.diving && !g_dive.plunging) {
             wanted = std::isfinite(input) ? input : g_config.idleRiseSpeed;
             // Back near the float line and not pushing down: hand the body back to vanilla surface swimming.
             if (depth < floatDepth + g_config.takeOverMargin && wanted >= 0.0f) {
@@ -383,8 +569,54 @@ std::uintptr_t hookFloat(void* state, void* ctrl, void* a3, void* a4)
 {
     if (ctrl && ctrl == playerController()) {
         ++g_dive.floatSteps;
+        float vz = 0.0f;
+        if (readVerticalVelocity(ctrl, vz) && vz < 0.0f) {
+            const float down = -vz;
+            const float prev = g_airDownSpeed.load(std::memory_order_relaxed);
+            if (down > prev) {
+                g_airDownSpeed.store(down, std::memory_order_relaxed);
+            }
+            g_airTick.store(GetTickCount64(), std::memory_order_relaxed);
+        }
+        g_leftSwim.store(true, std::memory_order_relaxed);
     }
     return g_origFloat(state, ctrl, a3, a4);
+}
+
+std::uintptr_t hookInAir(void* state, void* ctrl, void* a3, void* a4)
+{
+    if (ctrl && ctrl == playerController()) {
+        float vz = 0.0f;
+        if (readVerticalVelocity(ctrl, vz)) {
+            g_airDownSpeed.store(vz < 0.0f ? -vz : 0.0f, std::memory_order_relaxed);
+            g_airTick.store(GetTickCount64(), std::memory_order_relaxed);
+        }
+        g_leftSwim.store(true, std::memory_order_relaxed);
+    }
+    return g_origInAir(state, ctrl, a3, a4);
+}
+
+std::uintptr_t hookJump(void* state, void* ctrl, void* a3, void* a4)
+{
+    if (ctrl && ctrl == playerController()) {
+        float vz = 0.0f;
+        if (readVerticalVelocity(ctrl, vz)) {
+            g_airDownSpeed.store(vz < 0.0f ? -vz : 0.0f, std::memory_order_relaxed);
+            g_airTick.store(GetTickCount64(), std::memory_order_relaxed);
+        }
+        g_leftSwim.store(true, std::memory_order_relaxed);
+    }
+    return g_origJump(state, ctrl, a3, a4);
+}
+
+std::uintptr_t hookOnGround(void* state, void* ctrl, void* a3, void* a4)
+{
+    if (ctrl && ctrl == playerController()) {
+        g_airDownSpeed.store(0.0f, std::memory_order_relaxed);
+        g_airTick.store(0, std::memory_order_relaxed);
+        g_leftSwim.store(true, std::memory_order_relaxed);
+    }
+    return g_origOnGround(state, ctrl, a3, a4);
 }
 }
 
@@ -403,6 +635,23 @@ bool SwimHook::install(Logger& logger, const DiveConfig& config)
         g_origSwim = reinterpret_cast<Simulate>(swim.write_vfunc(kSimulateSlot, &hookSwim));
         REL::Relocation<std::uintptr_t> floating{ RE::VTABLE::bhkCharacterStateFloating[0] };
         g_origFloat = reinterpret_cast<Simulate>(floating.write_vfunc(kSimulateSlot, &hookFloat));
+        REL::Relocation<std::uintptr_t> inAir{ RE::VTABLE::bhkCharacterStateInAir[0] };
+        g_origInAir = reinterpret_cast<Simulate>(inAir.write_vfunc(kSimulateSlot, &hookInAir));
+        REL::Relocation<std::uintptr_t> jumping{ RE::VTABLE::bhkCharacterStateJumping[0] };
+        g_origJump = reinterpret_cast<Simulate>(jumping.write_vfunc(kSimulateSlot, &hookJump));
+        REL::Relocation<std::uintptr_t> onGround{ RE::VTABLE::bhkCharacterStateOnGround[0] };
+        g_origOnGround = reinterpret_cast<Simulate>(onGround.write_vfunc(kSimulateSlot, &hookOnGround));
+        try {
+            // PlayerControls::Manager BSInputEventReceiver base (offset +0x00 -> vtable index 8).
+            REL::Relocation<std::uintptr_t> inputVtbl{ RE::VTABLE::PlayerControls__Manager[8] };
+            g_origInput = reinterpret_cast<ProcessInput>(inputVtbl.write_vfunc(kProcessInputSlot, &hookProcessInput));
+            char iline[160];
+            std::snprintf(iline, sizeof(iline), "[pad] gamepad input hooked (PlayerControls vtable %p, dive 0x%04X, rise 0x%04X).",
+                          reinterpret_cast<void*>(inputVtbl.address()), config.diveButton, config.riseButton);
+            logger.info(iline);
+        } catch (const std::exception& ex) {
+            logger.warn(std::string("[pad] gamepad input hook unavailable: ") + ex.what());
+        }
         char line[200];
         std::snprintf(line, sizeof(line), "Swim hooks installed: swimming vtable %p, floating vtable %p.",
                       reinterpret_cast<void*>(swim.address()), reinterpret_cast<void*>(floating.address()));

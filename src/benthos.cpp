@@ -2,6 +2,7 @@
 
 #include <cstdio>
 
+#include "dry_volumes.h"
 #include "life_common.h"
 
 #include <vector>
@@ -630,6 +631,7 @@ void Benthos::readSamples(const float* results4, int count, const float camAt[3]
         const float at[3] = { camAt[0] + r[0], camAt[1] + r[1], camAt[2] + r[2] };
         if (at[2] > surfaceZ - 0.4f) continue;   // not under water
         if (nearPlayer(at)) continue;            // the diver's own body
+        if (DryVolumes::contains(at, 0.35f)) continue;   // dry hab floor/walls are not seabed
         // rough seas draw the waves into the depth buffer: seen from below, a wave face can pass for a seabed slope
         // (Volii, 2026-11-28: troughs to 2.7 m, normal z 0.7..0.9). Near the surface, only what is below the camera
         if (surfaceZ - at[2] < 3.0f && at[2] > camAt[2] - 0.3f) continue;

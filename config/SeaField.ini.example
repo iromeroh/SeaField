@@ -12,12 +12,17 @@ diagnostics = false
 ; hold to swim down / up: a letter, or a virtual-key code (0x20 = Space). Both stand down while a free camera is on
 dive_key = C
 rise_key = 0x20
+; controller buttons to dive / rise (Xbox or PlayStation names: A/Cross, B/Circle, X/Square, Y/Triangle,
+; LB/L1, RB/R1, LT/L2, RT/R2, LS/L3, RS/R3, DPAD_UP/DOWN/LEFT/RIGHT, BACK/Share, START/Options, or 0 = off).
+; Defaults match Starfield's Crouch (right face button: B / Circle) and Jump (top face button: Y / Triangle)
+dive_button = B
+rise_button = Y
 ; true / false: swimming forward while looking down / up also dives / rises
 pitch_steering = true
 ; degrees: how far you must look down / up before forward swimming starts diving / rising
 pitch_deadzone_degrees = 15
-; technical: which camera axis counts as "forward" for look-to-dive (0 or 1). Leave as is
-pitch_axis = 0
+; deprecated (kept for backwards compatibility with older INIs; camera forward row is now always used)
+pitch_axis = 1
 ; metres per second: diving and rising speeds
 dive_speed = 2.0
 rise_speed = 2.5
@@ -27,6 +32,8 @@ idle_rise_speed = 0.15
 acceleration = 4.0
 ; metres: how close to the surface you must rise before normal surface swimming takes over again
 take_over_margin = 0.25
+; jumping/falling into water carries you below the surface proportionally to landing speed (0 = off, 1 = normal)
+plunge = 1.0
 
 [Underwater]
 ; How things look while your camera is underwater (needs SeaField.esm). Two layers work together:
@@ -206,3 +213,24 @@ shadows = 1.0
 ; planets without seabed life, as planet form IDs (hex, comma-separated; empty = none). Rough seas there draw their
 ; waves where the seabed should be. Default: Volii Alpha (Neon's planet)
 skip_planets = 0005E3A5
+
+[Bubbles]
+; Subtle underwater bubbles: occasional small breath trails rising from the diver's head/rebreather, plus sparse
+; spontaneous trickles rising from the seabed and quiet underwater locations. true / false
+enabled = true
+; periodic small breath bubble trails from the diver's head underwater
+breath = true
+; sparse spontaneous bubble streams from seabed seeps / underwater spots
+ambient = true
+; frequency & spot count multiplier (0.1..3.0; 1.0 = subtle)
+density = 1.0
+; bubble size multiplier (0.2..3.0)
+size = 1.0
+; rim / specular glint brightness multiplier (0.1..3.0)
+brightness = 1.0
+
+[DryHabs]
+; Keep submerged sealed outpost habs (vanilla and modded ENV_SealedEnvironment primitives) dry inside:
+; walk and breathe normally inside submerged habs, turn off underwater tint inside, and render underwater
+; optics and marine life outside transparent glass domes and windows. true / false
+enabled = true

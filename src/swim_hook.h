@@ -14,6 +14,8 @@ struct DiveConfig
     bool diagnostics{ true };      // once-per-second log of the player's swim controller
     int diveKey{ 'C' };            // hold to swim down (virtual-key code)
     int riseKey{ 0x20 };           // hold to swim up (VK_SPACE)
+    int diveButton{ 0x2000 };      // gamepad button to dive (Starfield idCode; 0x2000 = B / Circle, 0 = off)
+    int riseButton{ 0x8000 };      // gamepad button to rise (Starfield idCode; 0x8000 = Y / Triangle, 0 = off)
     bool pitchSteering{ true };    // moving while looking down/up also dives/rises
     float pitchDeadzoneDeg{ 15.0f };
     int pitchAxis{ 0 };            // camera matrix axis read as forward: 0 = column Y, 1 = row Y (see [cam] log)
@@ -22,6 +24,7 @@ struct DiveConfig
     float idleRiseSpeed{ 0.15f };  // m/s drift up with no input underwater (0 = neutral buoyancy)
     float acceleration{ 4.0f };    // m/s^2 towards the wanted vertical speed
     float takeOverMargin{ 0.25f }; // m below the vanilla float line before diving mode starts/ends
+    float plunge{ 1.0f };          // water-entry plunge depth multiplier when jumping/falling into water (0 = off)
 };
 
 namespace SwimHook
