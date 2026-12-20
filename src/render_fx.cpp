@@ -813,13 +813,14 @@ bool rayDryInterval(DryVol v, float3 d, out float t0, out float t1)
     return t1 > max(t0, 0.0);
 }
 
-// Walk out through connected dry hab volumes starting at camera t = 0 (bridges <= 0.35 m doorway seams).
-// Camera-containing volumes are sorted first on CPU, so interior pixels early-out on volume 0 in 1 iteration!
+// Walk out through connected dry hab volumes starting at camera t = 0 (bridges <= 0.60 m doorway/corner seams and
+// follows multi-module corridors up to 7 hops). Camera-containing volumes are sorted first on CPU, so interior pixels
+// early-out on volume 0 in 1 iteration!
 float dryExitDist(float3 d, float dist, int count)
 {
     float tExit = 0.0;
-    float stopAt = dist - 0.25;
-    [loop] for (int iter = 0; iter < 3; ++iter)
+    float stopAt = dist - 0.45;
+    [loop] for (int iter = 0; iter < 7; ++iter)
     {
         float nextExit = tExit;
         [loop] for (int i = 0; i < count; ++i)
@@ -827,7 +828,7 @@ float dryExitDist(float3 d, float dist, int count)
             float t0, t1;
             if (rayDryInterval(dryVols[i], d, t0, t1))
             {
-                if (t0 <= tExit + 0.35 && t1 > nextExit)
+                if (t0 <= tExit + 0.60 && t1 > nextExit)
                 {
                     nextExit = t1;
                     if (nextExit >= stopAt) return nextExit;
@@ -901,7 +902,7 @@ PSOut PS(float4 pos : SV_Position)
     if (dryCam)
     {
         tStart = dryExitDist(d, dist, dryCount);
-        if (dist <= tStart + 0.25)
+        if (dist <= tStart + 0.45)
         {
             o.add = float4(0, 0, 0, 0);
             o.transmit = float4(1, 1, 1, 1);
@@ -1750,7 +1751,7 @@ float dryStartDistF(float3 wpos, float dist)
     float3 d = wpos / max(dist, 1e-4);
     float tExit = 0.0;
     float stopAt = dist - 0.05;
-    [loop] for (int iter = 0; iter < 3; ++iter)
+    [loop] for (int iter = 0; iter < 7; ++iter)
     {
         float nextExit = tExit;
         [loop] for (int i = 0; i < count; ++i)
@@ -1758,7 +1759,7 @@ float dryStartDistF(float3 wpos, float dist)
             float t0, t1;
             if (rayDryIntervalF(dryVols[i], d, t0, t1))
             {
-                if (t0 <= tExit + 0.35 && t1 > nextExit)
+                if (t0 <= tExit + 0.60 && t1 > nextExit)
                 {
                     nextExit = t1;
                     if (nextExit >= stopAt) return nextExit;

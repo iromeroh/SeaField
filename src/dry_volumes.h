@@ -24,6 +24,7 @@ enum Shape : std::uint32_t
 struct Config
 {
     bool enabled{ true };
+    bool allowUnderwaterBuilding{ true };   // unlock Outpost Beacon & module placement underwater (skip IN_WATER)
     bool diagnostics{ false };
 };
 
@@ -62,8 +63,10 @@ void onGameLoad();
 // Main thread: periodically rescan attached cells around refPos for sealed hab primitives.
 void update(const float refPos[3], bool refOk);
 
-// Thread-safe point containment test (margin > 0 expands each volume by margin metres).
+// Thread-safe point containment test (margin > 0 expands each volume by margin metres; overload allows asymmetric
+// top/bottom Z margins so roof exteriors stay wet while doorway seams stay dry).
 bool contains(const float worldPos[3], float margin = 0.0f);
+bool contains(const float worldPos[3], float xyMargin, float topZMargin, float botZMargin);
 
 // Thread-safe snapshot of the closest visible dry volumes around camPos (frustum-culled against camFwd, sorted
 // with camera-containing volumes first for 1-iteration shader early-out). Returns count written (0..min(max, kMaxGpu)).

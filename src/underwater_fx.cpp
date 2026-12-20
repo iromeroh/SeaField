@@ -1402,7 +1402,7 @@ void frame()
         g_waterZ.store(directWaterZ, std::memory_order_relaxed);
     }
     const bool belowSurface = depth > g_config.startDepth;
-    const bool camDry = belowSurface && haveCam && DryVolumes::contains(camPos, 0.25f);
+    const bool camDry = belowSurface && haveCam && DryVolumes::contains(camPos, 0.25f, -0.15f, 0.15f);
     const bool under = belowSurface && !camDry;
     syncUnderwaterRain(belowSurface);
 

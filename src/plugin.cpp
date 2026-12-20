@@ -319,7 +319,15 @@ void applyDryKey(const std::string& key, const std::string& value)
     DryVolumes::Config& c = g_dryConfig;
     if (key == "enabled") c.enabled = parseBool(value);
     else if (key == "diagnostics") c.diagnostics = parseBool(value);
+    else if (key == "allow_underwater_building") c.allowUnderwaterBuilding = parseBool(value);
     else g_logger.warn("Unknown [DryHabs] key '" + key + "'.");
+}
+
+void applyOutpostKey(const std::string& key, const std::string& value)
+{
+    DryVolumes::Config& c = g_dryConfig;
+    if (key == "allow_underwater_building") c.allowUnderwaterBuilding = parseBool(value);
+    else g_logger.warn("Unknown [Outpost] key '" + key + "'.");
 }
 
 void applyIniConfig()
@@ -363,6 +371,8 @@ void applyIniConfig()
             applyBubbleKey(key, value);
         } else if (section == "dryhabs") {
             applyDryKey(key, value);
+        } else if (section == "outpost") {
+            applyOutpostKey(key, value);
         }
     }
 }

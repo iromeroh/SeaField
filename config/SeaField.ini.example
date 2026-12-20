@@ -234,3 +234,8 @@ brightness = 1.0
 ; walk and breathe normally inside submerged habs, turn off underwater tint inside, and render underwater
 ; optics and marine life outside transparent glass domes and windows. true / false
 enabled = true
+
+[Outpost]
+; Allow placing Outpost Beacons and outpost modules (habs, glass domes, airlocks, props) underwater on the seabed.
+; Player-placed vanilla habs and domes spawn ENV_SealedEnvironment volumes automatically so [DryHabs] keeps them dry.
+allow_underwater_building = true
