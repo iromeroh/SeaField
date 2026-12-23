@@ -199,7 +199,7 @@ void Bubbles::readSamples(const float* results4, int count, const float camAt[3]
         const float at[3] = { camAt[0] + r[0], camAt[1] + r[1], camAt[2] + r[2] };
         if (at[2] > surfaceZ - 0.55f) continue;
         if (nearPlayerBody(at, player, playerOk)) continue;
-        if (DryVolumes::contains(at, 0.35f)) continue;
+        if (DryVolumes::contains(at, 1.8f, 1.2f, 0.4f)) continue;
         if (surfaceZ - at[2] < 3.0f && at[2] > camAt[2] - 0.25f) continue;   // rough-sea surface troughs
         const float cd = Life::len3(r);
         if (cd < 3.5f || cd > 22.0f) continue;

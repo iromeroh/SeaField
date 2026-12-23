@@ -307,6 +307,8 @@ void spawnColony(const float at[3], const float n[3], float camDist, float depth
             b.normal[c] = n[c];
             b.home[c] = b.p[c];
         }
+        // Keep scattered colony members off sloped/flared hab walls (e.g. truncated-pyramid Hydroponic A / Science Small) and roofs.
+        if (DryVolumes::contains(b.p, 1.8f, 1.2f, 0.4f)) continue;
         const bool still = sessile(b);
         const float worldUp[3] = { 0.0f, 0.0f, 1.0f };
         for (int c = 0; c < 3; ++c) b.up[c] = still ? n[c] * 0.6f + worldUp[c] * 0.4f : n[c];
@@ -414,7 +416,9 @@ int Benthos::update(const float camPos[3], float surfaceZ, float dt, float life,
     // twice the water's visibility in murky water (Volii: 72 m), so diving deep frees room for the deep seabed
     const float keep = std::clamp(2.0f * hideDistance, 40.0f, 120.0f);
     g_beings.erase(std::remove_if(g_beings.begin(), g_beings.end(),
-                                  [&](const Being& b) { return distTo(b, camPos) > keep; }),
+                                  [&](const Being& b) {
+                                      return distTo(b, camPos) > keep || DryVolumes::contains(b.p, 1.5f, 1.2f, 0.4f);
+                                  }),
                    g_beings.end());
     while (static_cast<int>(g_beings.size()) > g_target) {
         auto farthest = std::max_element(g_beings.begin(), g_beings.end(), [&](const Being& a, const Being& b) {
@@ -520,7 +524,7 @@ void Benthos::readSnaps(const float* results4, int count, const float camAt[3], 
             const float scene = r[1], dist = Life::len3(sf.rel[i]);
             const float k0 = dist > 1e-3f ? scene / dist : 1.0f;
             const float onRay[3] = { camAt[0] + sf.rel[i][0] * k0, camAt[1] + sf.rel[i][1] * k0, camAt[2] + sf.rel[i][2] * k0 };
-            if (nearPlayer(onRay)) break;   // the diver is in the way: try again later
+            if (nearPlayer(onRay) || DryVolumes::contains(onRay, 1.8f, 1.2f, 0.4f)) break;   // diver or hab hull is in the way
             if (dist > 1e-3f && std::fabs(scene - dist) < 0.6f) {
                 const float k = scene / dist - 1.0f;   // onto the seabed along the camera ray, gliding
                 for (int c = 0; c < 3; ++c) b.pending[c] += sf.rel[i][c] * k;
@@ -614,7 +618,7 @@ void Benthos::readSamples(const float* results4, int count, const float camAt[3]
         if (!(r[3] >= 0.0f) || !std::isfinite(r[0] + r[1] + r[2])) continue;
         const float z = camAt[2] + r[2];
         const float hit[3] = { camAt[0] + r[0], camAt[1] + r[1], z };
-        if (nearPlayer(hit)) continue;
+        if (nearPlayer(hit) || DryVolumes::contains(hit, 1.8f, 1.2f, 0.4f)) continue;
         if (z > surfaceZ - 0.35f || (surfaceZ - z < 3.0f && z > camAt[2] - 0.15f) || Life::len3(r) > 40.0f) continue;
         g_floor[g_floorNext++ % 32] = { surfaceZ - z, GetTickCount64() };
     }
@@ -631,7 +635,8 @@ void Benthos::readSamples(const float* results4, int count, const float camAt[3]
         const float at[3] = { camAt[0] + r[0], camAt[1] + r[1], camAt[2] + r[2] };
         if (at[2] > surfaceZ - 0.4f) continue;   // not under water
         if (nearPlayer(at)) continue;            // the diver's own body
-        if (DryVolumes::contains(at, 0.35f)) continue;   // dry hab floor/walls are not seabed
+        // Generous hull margin keeps benthics off sloped/flared exterior hab walls (truncated pyramids) and roofs.
+        if (DryVolumes::contains(at, 2.0f, 1.5f, 0.5f)) continue;
         // rough seas draw the waves into the depth buffer: seen from below, a wave face can pass for a seabed slope
         // (Volii, 2026-11-28: troughs to 2.7 m, normal z 0.7..0.9). Near the surface, only what is below the camera
         if (surfaceZ - at[2] < 3.0f && at[2] > camAt[2] - 0.3f) continue;
