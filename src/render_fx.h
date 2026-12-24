@@ -63,6 +63,7 @@ struct WaterView
     bool playerHeadOk{ false };
     bool firstPerson{ false };   // camera is in first person
     bool dryInterior{ false };   // camera is inside a submerged dry hab (mask interior, show water beyond glass)
+    float menuDark{ 0.0f };      // 0..1 smooth blend into dark aquatic menu theme (real darker water, crisp 3D items)
     bool helmetLight{ false };   // the player's helmet light is on (lights our creatures, render_fx.cpp)
     int causticsMode{ 0 };       // live (Numpad .): 0 as configured, 1 without shadows, 2 off
 };

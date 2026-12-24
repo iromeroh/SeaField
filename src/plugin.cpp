@@ -144,6 +144,13 @@ void applyUnderwaterKey(const std::string& key, const std::string& value)
     else if (key == "diagnostics") c.diagnostics = parseBool(value);
     else if (key == "start_depth") c.startDepth = parseFloat(value, c.startDepth, 0.0f, 20.0f);
     else if (key == "oxygen_bar") c.oxygenBar = parseBool(value);
+    else if (key == "menu_style") {
+        const std::string v = toLowerAscii(value);
+        if (v == "default" || v == "off" || v == "vanilla" || v == "none") c.menuStyle = UnderwaterFx::MenuStyle::kDefault;
+        else if (v == "dark" || v == "dim") c.menuStyle = UnderwaterFx::MenuStyle::kDark;
+        else if (v == "full" || v == "on" || v == "water") c.menuStyle = UnderwaterFx::MenuStyle::kFull;
+        else g_logger.warn("Unknown [Underwater] menu_style '" + value + "' (use dark, default, or full).");
+    }
     else if (key == "adaptation") c.adaptation = parseFloat(value, c.adaptation, 0.0f, 1.0f);
     else if (key == "tint_amount") c.tintAmount = parseFloat(value, c.tintAmount, 0.0f, 1.0f);
     else if (key == "brightness_floor") c.brightnessFloor = parseFloat(value, c.brightnessFloor, 0.0f, 1.0f);

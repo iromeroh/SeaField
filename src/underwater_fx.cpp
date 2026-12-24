@@ -12,6 +12,7 @@
 #include "RE/T/TESForm.h"
 #include "RE/T/TESObjectREFR.h"
 #include "RE/T/TESWaterForm.h"
+#include "RE/U/UI.h"
 
 #include <algorithm>
 #include <atomic>
@@ -88,6 +89,8 @@ struct FxState
     void* instance{ nullptr };     // we hold one reference
     float presence{ 0.0f };        // 0..1 fade in/out for whole-screen IMAD (off inside dry habs)
     float shaderPresence{ 0.0f };  // 0..1 fade in/out for 3D shader (stays on inside submerged dry habs for domes)
+    float menuBlend{ 0.0f };       // 0..1 smooth transition into menu_style when a 3D menu opens
+    ULONGLONG menuOpenSince{ 0 };  // tick when the current fullscreen 3D menu opened
     std::uint32_t waterId{ 0xFFFFFFFF };
     WaterProfile profile{};
     ULONGLONG lastFrame{ 0 };
@@ -1314,18 +1317,103 @@ bool helmetLightOn()
     return on;
 }
 
+// Fullscreen / 3D menus that replace the live world viewport (Inventory, Ship, Star Map, Skills, Powers, etc.)
+// where SeaField's underwater shader & IMAD can switch to vanilla (default) or a darker aquatic theme (dark).
+// Intentionally excludes live-world overlays (DataMenu Tab wheel, PauseMenu, HUDMenu, MonocleMenu scanner,
+// PhotoModeMenu, WorkshopBuilderMenu, DialogueMenu, Console) so the live underwater world stays underwater behind
+// them with no flash back to above-water air lighting.
+RE::UI* getUiSingletonSafe()
+{
+    __try {
+        return RE::UI::GetSingleton();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+bool callIsMenuOpenSafe(RE::UI* ui, const RE::BSFixedString* name)
+{
+    __try {
+        return ui && name && ui->IsMenuOpen(*name);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+const char* activeFullscreenMenuName()
+{
+    static constexpr const char* kMenuNames[] = {
+        "InventoryMenu",
+        "GalaxyStarMapMenu",
+        "StarMapMenu",
+        "MapMenu",
+        "SpaceshipEditorMenu",
+        "ShipCrewMenu",
+        "ShipCrewAssignMenu",
+        "ShipRefuelMenu",
+        "WeaponGroupAssignmentMenu",
+        "SkillsMenu",
+        "PowersMenu",
+        "StatusMenu",
+        "MissionMenu",
+        "BSMissionMenu",
+        "MissionBoardMenu",
+        "ContainerMenu",
+        "BarterMenu",
+        "ResearchMenu",
+        "ArmorCraftingMenu",
+        "WeaponsCraftingMenu",
+        "DrugsCraftingMenu",
+        "FoodCraftingMenu",
+        "IndustrialCraftingMenu",
+        "BookMenu",
+        "DataSlateMenu",
+        "TerminalMenu",
+        "GenesisTerminalMenu",
+        "ChargenMenu",
+        "PhotoGalleryMenu",
+        "CreationsMenu",
+        "LoadingMenu",
+        "MainMenu",
+    };
+    static constexpr std::size_t kCount = sizeof(kMenuNames) / sizeof(kMenuNames[0]);
+
+    RE::UI* ui = getUiSingletonSafe();
+    if (!ui) return nullptr;
+
+    static RE::BSFixedString cached[kCount];
+    static bool initialized = false;
+    if (!initialized) {
+        initialized = true;
+        try {
+            for (std::size_t i = 0; i < kCount; ++i) {
+                cached[i] = kMenuNames[i];
+            }
+        } catch (...) {
+            return nullptr;
+        }
+    }
+    for (std::size_t i = 0; i < kCount; ++i) {
+        if (callIsMenuOpenSafe(ui, &cached[i])) {
+            return kMenuNames[i];
+        }
+    }
+    return nullptr;
+}
+
 // Water shader state for the render thread (render_fx.h).
-void publishWaterView(float depth, bool dryInterior)
+void publishWaterView(float depth, bool dryInterior, float menuSuppress, float menuDark)
 {
     const WaterProfile& wp = g_fx.profile;
     RenderFx::WaterView v;
-    v.strength = g_fx.shaderPresence;
+    v.strength = g_fx.shaderPresence * (1.0f - menuSuppress);
     v.cameraDepth = (std::max)(0.0f, depth);
     v.playerOk = playerPosition(v.player);   // seabed samples must not land on the diver (render_fx.cpp)
     v.firstPerson = cameraIsFirstPerson();
     v.dryInterior = dryInterior;
-    v.playerHeadOk = v.strength > 0.0f && playerHeadPosition(v.playerHead, v.player, v.playerOk);
-    v.helmetLight = v.strength > 0.0f && helmetLightOn();
+    v.menuDark = menuDark;
+    v.playerHeadOk = menuDark < 0.5f && v.strength > 0.0f && playerHeadPosition(v.playerHead, v.player, v.playerOk);
+    v.helmetLight = menuDark < 0.5f && v.strength > 0.0f && helmetLightOn();
 
     float L[3];
     float hour = -1.0f;
@@ -1415,7 +1503,43 @@ void frame()
     g_fx.presence = under ? (std::min)(1.0f, g_fx.presence + step) : (std::max)(0.0f, g_fx.presence - step);
     g_fx.shaderPresence =
         belowSurface ? (std::min)(1.0f, g_fx.shaderPresence + step) : (std::max)(0.0f, g_fx.shaderPresence - step);
-    publishWaterView(depth, camDry);
+
+    const char* menuName =
+        ((belowSurface || g_fx.presence > 0.0f || g_fx.shaderPresence > 0.0f) &&
+         g_config.menuStyle != UnderwaterFx::MenuStyle::kFull)
+            ? activeFullscreenMenuName()
+            : nullptr;
+    const bool menuOpen = menuName != nullptr;
+    if (menuOpen) {
+        if (!g_fx.menuOpenSince) g_fx.menuOpenSince = now;
+        const bool isDefault = g_config.menuStyle == UnderwaterFx::MenuStyle::kDefault;
+        // In default mode wait briefly (~140 ms) while Starfield finishes hiding the live world behind the menu
+        // transition, preventing a flash of raw above-water air/sunset lighting; then blend smoothly.
+        if (!isDefault || now - g_fx.menuOpenSince >= 140) {
+            const float rate = isDefault ? 12.0f : 4.5f;
+            g_fx.menuBlend = (std::min)(1.0f, g_fx.menuBlend + rate * dt);
+        }
+    } else {
+        g_fx.menuOpenSince = 0;
+        g_fx.menuBlend = 0.0f;   // snap back immediately on exit so returning to the world never flashes air
+    }
+    const float menuSuppress = (g_config.menuStyle == UnderwaterFx::MenuStyle::kDefault) ? g_fx.menuBlend : 0.0f;
+    const float menuDark = (g_config.menuStyle == UnderwaterFx::MenuStyle::kDark) ? g_fx.menuBlend : 0.0f;
+    if (g_config.diagnostics) {
+        static const char* lastMenu = nullptr;
+        if (menuName != lastMenu) {
+            lastMenu = menuName;
+            if (menuName) {
+                g_logger->info(std::string("[fx] fullscreen menu open: ") + menuName +
+                               (g_config.menuStyle == UnderwaterFx::MenuStyle::kDark ? " (dark water theme)"
+                                                                                     : " (vanilla default)"));
+            } else {
+                g_logger->info("[fx] fullscreen menu closed");
+            }
+        }
+    }
+
+    publishWaterView(depth, camDry, menuSuppress, menuDark);
     if (belowSurface && now - g_fx.lastWaterCheck > 500) {
         g_fx.lastWaterCheck = now;
         if (g_config.waterProbe && under) {
@@ -1486,12 +1610,13 @@ void frame()
     }
     const Optics o = computeOptics(g_fx.profile, lastDepth);
 
-    float strength = g_fx.presence;
+    const float imadScale = 1.0f - g_fx.menuBlend;
+    float strength = g_fx.presence * imadScale;
     if (g_fx.optics) {
         writeFloats(g_fx.imad, g_fx.tintOffset, o.tint, 4);
         writeFloats(g_fx.imad, g_fx.fadeOffset, o.fade, 4);
     } else {
-        strength = g_fx.presence * (1.0f - o.brightness);   // darkness-only fallback
+        strength = g_fx.presence * imadScale * (1.0f - o.brightness);   // darkness-only fallback
     }
 
     if (!g_fx.instance && strength > 0.0f) {

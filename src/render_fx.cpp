@@ -1065,6 +1065,16 @@ PSOut PS(float4 pos : SV_Position)
         }
     }
 
+    // Dark aquatic menu theme: keep the full animated local-water effect (waves, rays, local colour) in the
+    // background, while keeping 3D foreground menu objects (items, ships, planets) crisp and high-contrast.
+    float menuDark = saturate(-lampBeam.w);
+    if (menuDark > 0.0 && raw > 0.0 && viewZ < 5000.0)
+    {
+        float fg = lerp(1.0, 0.18, menuDark);
+        mult = lerp(1.0.xxx, mult, fg);
+        add *= fg;
+    }
+
     mult = lerp(1.0.xxx, mult, strength);
     add *= strength;
     o.add = float4(add, 0);
@@ -4063,7 +4073,8 @@ void drawWater(void* ctx, void* res)
     srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     srv.Texture2D.MipLevels = 1;
     g_gpu.device->CreateShaderResourceView(depth, &srv, srvCpu);
-    const bool refract = g_cfg.refraction > 0.0f && ensureSceneCopy(sd);
+    const float mDark = std::clamp(v.menuDark, 0.0f, 1.0f);
+    const bool refract = mDark < 0.5f && g_cfg.refraction > 0.0f && ensureSceneCopy(sd);
     {
         D3D12_CPU_DESCRIPTOR_HANDLE copyCpu = srvCpu;
         copyCpu.ptr += g_gpu.srvStride;
@@ -4085,7 +4096,23 @@ void drawWater(void* ctx, void* res)
     const float nearPlane = cam.nearPlane > 0.0f ? cam.nearPlane : g_cfg.nearPlane;
     const float ds = g_cfg.distanceScale;
     const float gain = g_cfg.inscatterScale;
-    const float sky = g_cfg.surfaceBrightness * v.surfaceGain * v.daylight;
+    // In dark aquatic menu mode, run the exact same animated local-water shader (waves, shafts, local water colour),
+    // but darkened & soft-capped so clear bright water never hides ships or planets, and deepen cameraDepth so the
+    // surface horizon sits cleanly overhead instead of cutting across the middle of the menu.
+    float insc[3] = { v.inscatter[0] * gain, v.inscatter[1] * gain, v.inscatter[2] * gain };
+    if (mDark > 0.0f) {
+        const float peak = (std::max)({ insc[0], insc[1], insc[2], 1e-4f });
+        const float targetPeak = (std::min)(peak * 0.24f, 0.26f);
+        const float darkScale = targetPeak / peak;
+        const float s = 1.0f + (darkScale - 1.0f) * mDark;
+        for (int c = 0; c < 3; ++c) insc[c] *= s;
+    }
+    const float menuDepth = (std::max)(0.0f, v.cameraDepth) +
+                            ((std::max)((std::max)(0.0f, v.cameraDepth), 10.0f) - (std::max)(0.0f, v.cameraDepth)) *
+                                mDark;
+    const float sky = g_cfg.surfaceBrightness * v.surfaceGain * v.daylight * (1.0f - 0.82f * mDark);
+    const float glint = g_cfg.glint * v.surfaceGain * (1.0f - 0.88f * mDark);
+    const float shafts = g_cfg.shafts * (1.0f - 0.30f * mDark);
     static LARGE_INTEGER qpcFreq{};
     if (!qpcFreq.QuadPart) QueryPerformanceFrequency(&qpcFreq);
     LARGE_INTEGER qpcNow{};
@@ -4106,23 +4133,24 @@ void drawWater(void* ctx, void* res)
         }
     }
     // seabed caustics, live mode (Numpad .): 0 as configured, 1 without shadows, 2 off
-    const float caustics = v.causticsMode == 2 ? 0.0f : g_cfg.caustics;
+    const float caustics = (v.causticsMode == 2 ? 0.0f : g_cfg.caustics) * (1.0f - mDark);
     const float causticShadows = v.causticsMode == 0 ? g_cfg.causticsShadows : 0.0f;
+    const float lampW = mDark > 0.0f ? -mDark : (v.helmetLight ? g_cfg.lamp : 0.0f);
     const float constants[kWaterConstants] = {
         v.kd[0] * ds, v.kd[1] * ds, v.kd[2] * ds, nearPlane,
         v.kd[0], v.kd[1], v.kd[2], (std::min)(1.0f, v.strength),
-        v.inscatter[0] * gain, v.inscatter[1] * gain, v.inscatter[2] * gain, (std::max)(0.0f, v.cameraDepth),
+        insc[0], insc[1], insc[2], menuDepth,
         v.toSun[0], v.toSun[1], v.toSun[2], v.daylight,
-        0.55f * sky, 0.78f * sky, 1.0f * sky, g_cfg.glint * v.surfaceGain,
-        cam.r0[0], cam.r0[1], cam.r0[2], v.helmetLight ? g_cfg.lampBeam : 0.0f,
+        0.55f * sky, 0.78f * sky, 1.0f * sky, glint,
+        cam.r0[0], cam.r0[1], cam.r0[2], (mDark < 0.5f && v.helmetLight) ? g_cfg.lampBeam : 0.0f,
         cam.r1[0], cam.r1[1], cam.r1[2], static_cast<float>(dryCount),
         cam.r3[0], cam.r3[1], cam.r3[2], v.dryInterior ? 1.0f : 0.0f,
-        g_cfg.maxDistance, seconds, g_cfg.shafts, g_cfg.shaftScale,
+        g_cfg.maxDistance, seconds, shafts, g_cfg.shaftScale,
         std::fmod(cam.pos[0], 1000.0f), std::fmod(cam.pos[1], 1000.0f), static_cast<float>(sd.Width),
         static_cast<float>(sd.Height),
         g_cfg.surfaceBlend, cam.ok ? 1.0f + (std::max)(0.0f, g_cfg.shaftShadows) : 0.0f, steep, speed,
         1.0f / (g_cfg.waveSize * size), v.windDir[0], v.windDir[1], refract ? g_cfg.refraction : 0.0f,
-        lampPos[0], lampPos[1], lampPos[2], v.helmetLight ? g_cfg.lamp : 0.0f,
+        lampPos[0], lampPos[1], lampPos[2], lampW,
         caustics, g_cfg.causticsScale, g_cfg.causticsBlur, causticShadows,
     };
     const D3D12_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(sd.Width), static_cast<float>(sd.Height), 0.0f, 1.0f };
@@ -4148,7 +4176,9 @@ void drawWater(void* ctx, void* res)
     cl->RSSetScissorRects(1, &sc);
     cl->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
     cl->DrawInstanced(3, 1, 0, 0);
-    drawFish(cl, depth, rtv, sd, slot, dryRing, dryCount, constants, cam, v);
+    if (mDark < 0.5f) {
+        drawFish(cl, depth, rtv, sd, slot, dryRing, dryCount, constants, cam, v);
+    }
     transition(cl, scene, D3D12_RESOURCE_STATE_RENDER_TARGET, kSceneState);
     restore(cl, *state);
     t_ours = false;
