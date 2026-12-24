@@ -103,6 +103,63 @@ float computeBoundR(const DryVolumes::Volume& v)
     return std::sqrt(v.half[0] * v.half[0] + v.half[1] * v.half[1] + v.half[2] * v.half[2]);
 }
 
+float volumeHalfZ(const DryVolumes::Volume& v)
+{
+    if (v.shape == DryVolumes::kCylinder) {
+        const float rx = v.axisX[2] * v.half[0];
+        const float ry = v.axisY[2] * v.half[1];
+        return std::sqrt(rx * rx + ry * ry) + std::fabs(v.axisZ[2]) * v.half[2];
+    }
+    if (v.shape == DryVolumes::kSphere) {
+        const float rx = v.axisX[2] * v.half[0];
+        const float ry = v.axisY[2] * v.half[1];
+        const float rz = v.axisZ[2] * v.half[2];
+        return std::sqrt(rx * rx + ry * ry + rz * rz);
+    }
+    return std::fabs(v.axisX[2]) * v.half[0] + std::fabs(v.axisY[2]) * v.half[1] + std::fabs(v.axisZ[2]) * v.half[2];
+}
+
+// True when `lower` shares the horizontal footprint of `upper` and meets/overlaps it vertically (e.g. a room below
+// a glass dome or co-located hex-hab primitives), without matching horizontally adjacent snapped modules.
+bool stackedWithVolume(const DryVolumes::Volume& lower, const DryVolumes::Volume& upper)
+{
+    const float lhz = volumeHalfZ(lower);
+    const float uhz = volumeHalfZ(upper);
+    const float lBot = lower.center[2] - lhz, lTop = lower.center[2] + lhz;
+    const float uBot = upper.center[2] - uhz, uTop = upper.center[2] + uhz;
+    if (lTop < uBot - 0.35f || lBot > uTop + 0.35f) return false;
+
+    const float dx = lower.center[0] - upper.center[0];
+    const float dy = lower.center[1] - upper.center[1];
+    const float dz = lower.center[2] - upper.center[2];
+    const float lx = dx * upper.axisX[0] + dy * upper.axisX[1] + dz * upper.axisX[2];
+    const float ly = dx * upper.axisY[0] + dy * upper.axisY[1] + dz * upper.axisY[2];
+    const float hx = upper.half[0] + 0.25f;
+    const float hy = upper.half[1] + 0.25f;
+    if (upper.shape == DryVolumes::kCylinder || upper.shape == DryVolumes::kSphere) {
+        const float nx = lx / hx;
+        const float ny = ly / hy;
+        return nx * nx + ny * ny <= 1.0f;
+    }
+    return std::fabs(lx) <= hx && std::fabs(ly) <= hy;
+}
+
+bool queryRawWaterHeight(void* cell, const float center[3], float& waterZ)
+{
+    if (!g_origWaterHeight || !cell) return false;
+    __try {
+        float pos[4] = { center[0], center[1], center[2], 0.0f };
+        float h = 0.0f;
+        void* water = nullptr;
+        const std::uint64_t ok = g_origWaterHeight(cell, pos, &h, &water, 0.0f, 0, 0, nullptr);
+        if ((ok & 0xFFu) == 0 || !std::isfinite(h) || h <= -9000.0f) return false;
+        waterZ = h;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 bool pointInVolume(const DryVolumes::Volume& v, const float p[3], float xyMargin, float topZMargin, float botZMargin)
 {
     const float dx = p[0] - v.center[0];
@@ -742,6 +799,66 @@ void DryVolumes::update(const float refPos[3], bool refOk)
         }
     }
 
+    // Keep only volumes that are completely underwater. Half-submerged habs have Starfield's own ocean surface mesh
+    // slicing visibly through the room, so leaving them flooded keeps physics and underwater FX consistent with the
+    // visible water plane. Dry-on-land habs are skipped too.
+    int waterlineCount = 0;
+    int aboveWaterCount = 0;
+    if (g_origWaterHeight && !pruned.empty()) {
+        constexpr float kRoofSubmergeMargin = 0.15f;   // keep roof/dome apex slightly below mean waterZ for waves
+        const std::size_t n = pruned.size();
+        std::vector<std::uint8_t> state(n, 0);   // 0 = fully submerged, 1 = straddles waterline, 2 = above/no water
+        for (std::size_t i = 0; i < n; ++i) {
+            const Volume& v = pruned[i];
+            float wz = 0.0f;
+            if (!queryRawWaterHeight(cell, v.center, wz)) {
+                state[i] = 2;
+                ++aboveWaterCount;
+                continue;
+            }
+            const float hz = volumeHalfZ(v);
+            const float botZ = v.center[2] - hz;
+            const float topZ = v.center[2] + hz;
+            if (botZ >= wz) {
+                state[i] = 2;
+                ++aboveWaterCount;
+            } else if (topZ > wz - kRoofSubmergeMargin) {
+                state[i] = 1;
+                ++waterlineCount;
+            }
+        }
+        // If a stacked upper volume (e.g. a glass dome or upper room share) straddles the waterline, keep any
+        // directly overlapping lower volume in the same footprint flooded too.
+        for (int pass = 0; pass < 4; ++pass) {
+            bool changed = false;
+            for (std::size_t i = 0; i < n; ++i) {
+                if (state[i] != 0) continue;
+                for (std::size_t j = 0; j < n; ++j) {
+                    if (state[j] != 1) continue;
+                    if (stackedWithVolume(pruned[i], pruned[j])) {
+                        state[i] = 1;
+                        ++waterlineCount;
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if (!changed) break;
+        }
+        std::vector<Volume> submerged;
+        std::vector<std::size_t> submergedIdx;
+        submerged.reserve(n);
+        submergedIdx.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            if (state[i] == 0) {
+                submerged.push_back(pruned[i]);
+                submergedIdx.push_back(keptIdx[i]);
+            }
+        }
+        pruned.swap(submerged);
+        keptIdx.swap(submergedIdx);
+    }
+
     const int count = static_cast<int>(pruned.size());
     AcquireSRWLockExclusive(&g_lock);
     g_volumes.swap(pruned);
@@ -750,8 +867,11 @@ void DryVolumes::update(const float refPos[3], bool refOk)
     if (count != g_lastLoggedCount && g_logger && (count > 0 || g_lastLoggedCount > 0)) {
         g_lastLoggedCount = count;
         char line[256];
-        std::snprintf(line, sizeof(line), "[dry] %d sealed hab volumes active (%zu pruned) across %d cells",
-                      count, built.size() - static_cast<std::size_t>(count), nCells);
+        std::snprintf(line, sizeof(line),
+                      "[dry] %d sealed hab volumes active (%zu pruned, %d waterline, %d above water) across %d cells",
+                      count, built.size() - static_cast<std::size_t>(count) - static_cast<std::size_t>(waterlineCount) -
+                                 static_cast<std::size_t>(aboveWaterCount),
+                      waterlineCount, aboveWaterCount, nCells);
         g_logger->info(line);
         if (g_cfg.diagnostics) {
             const int logMax = (std::min)(count, 40);
