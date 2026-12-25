@@ -17,6 +17,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 
 #include <windows.h>
 #include <d3d12.h>
@@ -29,10 +30,17 @@
 //   slot 6 = depth 0x29. At TemporalAA execute the graph has put both in 0xC0 (shader resource).
 namespace
 {
-constexpr std::uint64_t kTaaVtableId = 497712;   // CreationRendererPrivate::TemporalAA_idTech7RenderPass
+constexpr std::uint64_t kTaaVtableId = 497712;           // CreationRendererPrivate::TemporalAA_idTech7RenderPass
+constexpr std::uint64_t kDlssUpscaleVtableId = 496351;   // CreationRendererPrivate::DLSSUpscaleRenderPass
+constexpr std::uint64_t kFsr2UpscaleVtableId = 497102;   // CreationRendererPrivate::FSR2UpscaleRenderPass
+constexpr std::uint64_t kFsr3UpscaleVtableId = 497104;   // CreationRendererPrivate::FSR3UpscaleRenderPass
+constexpr std::uint64_t kXessUpscaleVtableId = 496354;   // CreationRendererPrivate::XeSSUpscaleRenderPass
+constexpr std::uint64_t kHdrCompositeVtableId = 483884;  // CreationRendererPrivate::HDRCompositeRenderPass
 constexpr std::size_t kExecuteSlot = 7;
 constexpr int kSceneSlot = 2;
 constexpr int kDepthSlot = 6;
+constexpr std::uint64_t kSceneKey = 0x1f;
+constexpr std::uint64_t kDepthKey = 0x29;
 constexpr UINT kRing = 64;
 // the water's 52 (including lampBeam) + fishParams (4) + lifeParams (4) + camOffset (3) = 63;
 // the root signature holds at most 64 DWORDs, the descriptor table takes one
@@ -52,8 +60,38 @@ constexpr D3D12_RESOURCE_STATES kSceneState =
 
 using Execute = void (*)(void* pass, void* ctx, void* res, void* spare);
 Execute g_origTaa = nullptr;
+Execute g_origDlss = nullptr;
+Execute g_origFsr2 = nullptr;
+Execute g_origFsr3 = nullptr;
+Execute g_origXess = nullptr;
+Execute g_origHdr = nullptr;
+std::atomic<ULONGLONG> g_lastTaaTick{ 0 };
+std::atomic<ULONGLONG> g_lastUpscaleTick{ 0 };
 Logger* g_logger = nullptr;
 RenderFx::Config g_cfg;
+
+// Live D3D12 resource states tracked from Starfield's own ResourceBarrier calls so fallback passes
+// (DLSS/FSR2/FSR3/XeSS/HDRComposite when bTemporalAA_idTech7=0 & Motion Blur Off) always transition
+// scene & depth from/to their exact current state.
+SRWLOCK g_resStateLock = SRWLOCK_INIT;
+std::unordered_map<ID3D12Resource*, D3D12_RESOURCE_STATES> g_resStates;
+
+bool lookupResourceState(ID3D12Resource* r, D3D12_RESOURCE_STATES& out)
+{
+    if (!r) return false;
+    AcquireSRWLockShared(&g_resStateLock);
+    const auto it = g_resStates.find(r);
+    const bool found = it != g_resStates.end();
+    if (found) out = it->second;
+    ReleaseSRWLockShared(&g_resStateLock);
+    return found;
+}
+
+D3D12_RESOURCE_STATES trackedResourceState(ID3D12Resource* r, D3D12_RESOURCE_STATES fallback)
+{
+    D3D12_RESOURCE_STATES st = fallback;
+    return lookupResourceState(r, st) ? st : fallback;
+}
 
 struct Shared
 {
@@ -154,6 +192,7 @@ struct TrackedState
     BOOL rtsSingle = FALSE;
     bool hasDsv = false;
     D3D12_CPU_DESCRIPTOR_HANDLE dsv{};
+    bool resetSeen = false;
 
     void clear(ID3D12GraphicsCommandList* list)
     {
@@ -203,6 +242,7 @@ enum Slot : int
     kViewports = 21,
     kScissors = 22,
     kSetPso = 25,
+    kResourceBarrier = 26,
     kSetHeaps = 28,
     kGfxRootSig = 30,
     kGfxTable = 32,
@@ -232,6 +272,7 @@ HRESULT STDMETHODCALLTYPE hkReset(GCL* cl, ID3D12CommandAllocator* a, ID3D12Pipe
         TrackedState& s = stateFor(cl);
         s.clear(cl);
         s.pso = pso;
+        s.resetSeen = true;
     }
     return hr;
 }
@@ -393,6 +434,25 @@ void STDMETHODCALLTYPE hkRenderTargets(GCL* cl, UINT n, const D3D12_CPU_DESCRIPT
     }
 }
 
+void STDMETHODCALLTYPE hkResourceBarrier(GCL* cl, UINT n, const D3D12_RESOURCE_BARRIER* barriers)
+{
+    orig<void(STDMETHODCALLTYPE*)(GCL*, UINT, const D3D12_RESOURCE_BARRIER*)>(kResourceBarrier)(cl, n, barriers);
+    if (!t_ours && barriers && n > 0 && n <= 128) {
+        AcquireSRWLockExclusive(&g_resStateLock);
+        if (g_resStates.size() > 2048) {
+            g_resStates.clear();
+        }
+        for (UINT i = 0; i < n; ++i) {
+            if (barriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && barriers[i].Transition.pResource &&
+                (barriers[i].Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES ||
+                 barriers[i].Transition.Subresource == 0)) {
+                g_resStates[barriers[i].Transition.pResource] = barriers[i].Transition.StateAfter;
+            }
+        }
+        ReleaseSRWLockExclusive(&g_resStateLock);
+    }
+}
+
 bool patchCommandList(std::uint64_t cmdList)
 {
     const std::uint64_t vt = q(cmdList);
@@ -408,6 +468,7 @@ bool patchCommandList(std::uint64_t cmdList)
         { kViewports, reinterpret_cast<void*>(&hkViewports) },
         { kScissors, reinterpret_cast<void*>(&hkScissors) },
         { kSetPso, reinterpret_cast<void*>(&hkSetPso) },
+        { kResourceBarrier, reinterpret_cast<void*>(&hkResourceBarrier) },
         { kSetHeaps, reinterpret_cast<void*>(&hkSetHeaps) },
         { kGfxRootSig, reinterpret_cast<void*>(&hkGfxRootSig) },
         { kGfxTable, reinterpret_cast<void*>(&hkGfxTable) },
@@ -3984,6 +4045,7 @@ bool checkFormats(ID3D12Resource* scene, ID3D12Resource* depth, D3D12_RESOURCE_D
 
 void transition(GCL* cl, ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to)
 {
+    if (from == to) return;
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     b.Transition.pResource = r;
@@ -3993,14 +4055,99 @@ void transition(GCL* cl, ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RE
     cl->ResourceBarrier(1, &b);
 }
 
-void drawWater(void* ctx, void* res)
+bool safeGetDesc(ID3D12Resource* r, D3D12_RESOURCE_DESC& out)
+{
+    if (!r) return false;
+    __try {
+        out = r->GetDesc();
+        return out.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && out.Width > 0 && out.Height > 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Locate matching pre-upscale HDR scene (R11G11B10_FLOAT, ALLOW_RENDER_TARGET) and scene depth
+// (R32G8X24_TYPELESS, ALLOW_DEPTH_STENCIL, identical Width x Height) for fallback passes (DLSS/FSR2/FSR3/XeSS
+// and HDRComposite). Prefers key 0x1f / SRV-state inputs so compute upscaler UAV outputs are never selected.
+bool findSceneAndDepthFallback(void* res, int maxSlots, ID3D12Resource*& sceneOut, ID3D12Resource*& depthOut)
+{
+    sceneOut = nullptr;
+    depthOut = nullptr;
+    struct Cand { ID3D12Resource* res; std::uint64_t key; D3D12_RESOURCE_DESC desc; };
+    Cand scenes[8]{};
+    int nScenes = 0;
+    Cand depths[8]{};
+    int nDepths = 0;
+
+    for (int s = 0; s < maxSlots; ++s) {
+        std::uint64_t key = 0;
+        ID3D12Resource* r = passResource(res, s, &key);
+        D3D12_RESOURCE_DESC desc{};
+        if (!safeGetDesc(r, desc)) continue;
+        if (desc.Format == DXGI_FORMAT_R11G11B10_FLOAT && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) {
+            bool dup = false;
+            for (int k = 0; k < nScenes; ++k) if (scenes[k].res == r) dup = true;
+            if (!dup && nScenes < 8) scenes[nScenes++] = { r, key, desc };
+        } else if (desc.Format == DXGI_FORMAT_R32G8X24_TYPELESS && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) {
+            bool dup = false;
+            for (int k = 0; k < nDepths; ++k) if (depths[k].res == r) dup = true;
+            if (!dup && nDepths < 8) depths[nDepths++] = { r, key, desc };
+        }
+    }
+
+    // If depth was not among this pass's direct handles (e.g. HDRComposite), look it up in the frame registry (res[1]).
+    if (nDepths == 0 && nScenes > 0) {
+        const std::uint64_t rptr = reinterpret_cast<std::uint64_t>(res);
+        const std::uint64_t reg = q(rptr + 8);
+        const std::uint32_t count = d(reg + 8);
+        const std::uint64_t arr = q(reg + 0x10);
+        for (std::uint32_t i = 0; i < count && i < 4096 && nDepths < 8; ++i) {
+            const std::uint64_t e = arr + 0xd8ull * i;
+            const std::uint64_t key = q(e + 0xb8);
+            auto* dr = reinterpret_cast<ID3D12Resource*>(q(q(q(e + 0xc8) + 0x58) + 0x38));
+            D3D12_RESOURCE_DESC desc{};
+            if (!safeGetDesc(dr, desc)) continue;
+            if (desc.Format == DXGI_FORMAT_R32G8X24_TYPELESS && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) {
+                bool dup = false;
+                for (int k = 0; k < nDepths; ++k) if (depths[k].res == dr) dup = true;
+                if (!dup) depths[nDepths++] = { dr, key, desc };
+            }
+        }
+    }
+
+    // Score matching (scene, depth) pairs: exact key 0x1f/0x29 and SRV (non-UAV) state win cleanly even at 100% DLAA.
+    int bestScore = -1;
+    for (int i = 0; i < nScenes; ++i) {
+        for (int j = 0; j < nDepths; ++j) {
+            if (scenes[i].desc.Width != depths[j].desc.Width || scenes[i].desc.Height != depths[j].desc.Height) {
+                continue;
+            }
+            int score = 1;
+            if (scenes[i].key == kSceneKey) score += 20;
+            if (depths[j].key == kDepthKey) score += 10;
+            D3D12_RESOURCE_STATES st = kSceneState;
+            if (lookupResourceState(scenes[i].res, st)) {
+                if (st & D3D12_RESOURCE_STATE_UNORDERED_ACCESS) score -= 50;   // upscaler output, not input
+                else if (st & kSceneState) score += 8;
+            }
+            if (score > bestScore) {
+                bestScore = score;
+                sceneOut = scenes[i].res;
+                depthOut = depths[j].res;
+            }
+        }
+    }
+    return sceneOut != nullptr && depthOut != nullptr && bestScore > 0;
+}
+
+void drawWater(void* ctx, void* res, const char* passName, bool isFallback, int fallbackMaxSlots)
 {
     Shared p;
     {
         std::lock_guard lock(g_paramMutex);
         p = g_params;
     }
-    // Track state from the first frame on, so the engine's heaps are known when the player dives.
+    // Track state from the first frame on, so the engine's heaps and resource barriers are known when the player dives.
     auto* cl = reinterpret_cast<GCL*>(q(q(q(reinterpret_cast<std::uint64_t>(ctx) + 0x138) + 0x120) + 0x60));
     if (!cl || !patchCommandList(reinterpret_cast<std::uint64_t>(cl))) {
         return;
@@ -4010,7 +4157,7 @@ void drawWater(void* ctx, void* res)
         return;
     }
     TrackedState* state = findState(cl);
-    if (!state || !state->numHeaps) {
+    if (!state || (!state->numHeaps && !state->resetSeen)) {
         return;   // we could not put the engine's descriptor heaps back: skip this frame
     }
     if (state->argsOverflow) {
@@ -4021,14 +4168,35 @@ void drawWater(void* ctx, void* res)
         }
         return;
     }
-    ID3D12Resource* scene = passResource(res, kSceneSlot, nullptr);
-    ID3D12Resource* depth = passResource(res, kDepthSlot, nullptr);
+    ID3D12Resource* scene = nullptr;
+    ID3D12Resource* depth = nullptr;
+    if (!isFallback) {
+        scene = passResource(res, kSceneSlot, nullptr);
+        depth = passResource(res, kDepthSlot, nullptr);
+    } else {
+        if (!findSceneAndDepthFallback(res, fallbackMaxSlots, scene, depth)) {
+            return;
+        }
+    }
     if (!scene || !depth) {
         return;
     }
     D3D12_RESOURCE_DESC sd{};
     if (!checkFormats(scene, depth, sd)) {
         return;
+    }
+    const D3D12_RESOURCE_STATES sceneState = trackedResourceState(scene, kSceneState);
+    const D3D12_RESOURCE_STATES depthState = trackedResourceState(depth, kSceneState);
+    {
+        static const char* lastActivePass = nullptr;
+        if (passName != lastActivePass) {
+            lastActivePass = passName;
+            char line[192];
+            std::snprintf(line, sizeof(line), "[shader] active pass: %s%s (scene state 0x%X, depth state 0x%X)",
+                          passName, isFallback ? " [fallback]" : "", static_cast<unsigned>(sceneState),
+                          static_cast<unsigned>(depthState));
+            g_logger->info(line);
+        }
     }
     {
         std::lock_guard lock(g_gpuMutex);
@@ -4157,14 +4325,15 @@ void drawWater(void* ctx, void* res)
     const D3D12_RECT sc{ 0, 0, static_cast<LONG>(sd.Width), static_cast<LONG>(sd.Height) };
 
     t_ours = true;
+    transition(cl, depth, depthState, kSceneState);
     if (refract) {   // the scene as it is before our pass, for the refracted view through the surface
-        transition(cl, scene, kSceneState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        transition(cl, scene, sceneState, D3D12_RESOURCE_STATE_COPY_SOURCE);
         transition(cl, g_gpu.sceneCopy, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
         cl->CopyResource(g_gpu.sceneCopy, scene);
         transition(cl, g_gpu.sceneCopy, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         transition(cl, scene, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
     } else {
-        transition(cl, scene, kSceneState, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        transition(cl, scene, sceneState, D3D12_RESOURCE_STATE_RENDER_TARGET);
     }
     cl->SetDescriptorHeaps(1, &g_gpu.srvHeap);
     cl->SetPipelineState(g_gpu.pso);
@@ -4179,7 +4348,8 @@ void drawWater(void* ctx, void* res)
     if (mDark < 0.5f) {
         drawFish(cl, depth, rtv, sd, slot, dryRing, dryCount, constants, cam, v);
     }
-    transition(cl, scene, D3D12_RESOURCE_STATE_RENDER_TARGET, kSceneState);
+    transition(cl, scene, D3D12_RESOURCE_STATE_RENDER_TARGET, sceneState);
+    transition(cl, depth, kSceneState, depthState);
     restore(cl, *state);
     t_ours = false;
 
@@ -4197,14 +4367,61 @@ void drawWater(void* ctx, void* res)
     }
 }
 
+void ensureTrackingOnly(void* ctx)
+{
+    auto* cl = reinterpret_cast<GCL*>(q(q(q(reinterpret_cast<std::uint64_t>(ctx) + 0x138) + 0x120) + 0x60));
+    if (cl) {
+        patchCommandList(reinterpret_cast<std::uint64_t>(cl));
+    }
+}
+
 void hookTaa(void* pass, void* ctx, void* res, void* spare)
 {
+    g_lastTaaTick.store(GetTickCount64(), std::memory_order_relaxed);
     try {
-        drawWater(ctx, res);
+        drawWater(ctx, res, "TemporalAA_idTech7", false, 0);
     } catch (...) {
         t_ours = false;
     }
     g_origTaa(pass, ctx, res, spare);
+}
+
+template <Execute* OrigSlot, int MaxSlots>
+void hookUpscaleFallback(const char* name, void* pass, void* ctx, void* res, void* spare)
+{
+    const ULONGLONG now = GetTickCount64();
+    g_lastUpscaleTick.store(now, std::memory_order_relaxed);
+    try {
+        if (now - g_lastTaaTick.load(std::memory_order_relaxed) > 250) {
+            drawWater(ctx, res, name, true, MaxSlots);
+        } else {
+            ensureTrackingOnly(ctx);
+        }
+    } catch (...) {
+        t_ours = false;
+    }
+    (*OrigSlot)(pass, ctx, res, spare);
+}
+
+void hookDlss(void* p, void* c, void* r, void* s) { hookUpscaleFallback<&g_origDlss, 5>("DLSSUpscale", p, c, r, s); }
+void hookFsr2(void* p, void* c, void* r, void* s) { hookUpscaleFallback<&g_origFsr2, 5>("FSR2Upscale", p, c, r, s); }
+void hookFsr3(void* p, void* c, void* r, void* s) { hookUpscaleFallback<&g_origFsr3, 5>("FSR3Upscale", p, c, r, s); }
+void hookXess(void* p, void* c, void* r, void* s) { hookUpscaleFallback<&g_origXess, 4>("XeSSUpscale", p, c, r, s); }
+
+void hookHdrComposite(void* pass, void* ctx, void* res, void* spare)
+{
+    const ULONGLONG now = GetTickCount64();
+    try {
+        if (now - g_lastTaaTick.load(std::memory_order_relaxed) > 250 &&
+            now - g_lastUpscaleTick.load(std::memory_order_relaxed) > 250) {
+            drawWater(ctx, res, "HDRComposite", true, 5);
+        } else {
+            ensureTrackingOnly(ctx);
+        }
+    } catch (...) {
+        t_ours = false;
+    }
+    g_origHdr(pass, ctx, res, spare);
 }
 }
 
@@ -4226,7 +4443,29 @@ bool RenderFx::install(Logger& logger, const Config& config)
         logger.error(std::string("[shader] TemporalAA hook failed: ") + e.what());
         return false;
     }
-    logger.info("[shader] TemporalAA_idTech7 execute hooked (underwater absorption).");
+    struct FallbackDef { const char* name; std::uint64_t id; Execute* orig; Execute hook; };
+    const FallbackDef fallbacks[] = {
+        { "DLSSUpscale", kDlssUpscaleVtableId, &g_origDlss, &hookDlss },
+        { "FSR2Upscale", kFsr2UpscaleVtableId, &g_origFsr2, &hookFsr2 },
+        { "FSR3Upscale", kFsr3UpscaleVtableId, &g_origFsr3, &hookFsr3 },
+        { "XeSSUpscale", kXessUpscaleVtableId, &g_origXess, &hookXess },
+        { "HDRComposite", kHdrCompositeVtableId, &g_origHdr, &hookHdrComposite },
+    };
+    int hookedFallbacks = 0;
+    for (const auto& f : fallbacks) {
+        try {
+            REL::Relocation<std::uintptr_t> vt{ REL::ID(f.id) };
+            *f.orig = reinterpret_cast<Execute>(vt.write_vfunc(kExecuteSlot, f.hook));
+            ++hookedFallbacks;
+        } catch (const std::exception& e) {
+            logger.warn(std::string("[shader] fallback hook ") + f.name + " skipped: " + e.what());
+        }
+    }
+    char line[160];
+    std::snprintf(line, sizeof(line),
+                  "[shader] TemporalAA_idTech7 hooked (+ %d/5 fallback passes: DLSS/FSR2/FSR3/XeSS/HDRComposite).",
+                  hookedFallbacks);
+    logger.info(line);
     return true;
 }
 

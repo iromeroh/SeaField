@@ -54,7 +54,8 @@ Aquatic Rebreather
 
 Underwater Optics & Bubbles
   - Real-time underwater visuals integrated directly into the scene with
-    full support for TAA, DLSS, FSR2, XeSS, dynamic resolution, and frame
+    full support for TAA, DLSS, FSR2, FSR3, XeSS, native rendering (even
+    with TAA and Motion Blur disabled), dynamic resolution, and frame
     generation.
   - Per-water-type color and visibility (clear oceans, dark oceans, lakes,
     algae blooms, silt, mud, sulfuric water) — all customizable in the INI.
@@ -99,6 +100,13 @@ WHAT'S NEW IN 1.1
 - Added subtle diver breath bubbles and ambient seabed bubble streams.
 - Added [Underwater] menu_style setting (default, dark, or full) so
   Inventory, Ship, and Star Map menus stay clear and readable underwater.
+- Improved rendering compatibility: underwater visuals and marine life now
+  work automatically even when Temporal AA (bTemporalAA_idTech7=0) and
+  Motion Blur are disabled, across DLSS, FSR2, FSR3, XeSS, and native
+  rendering.
+- Improved underwater NPC handling so crew members who spawn outside on
+  the seabed transition into swimming instead of getting stuck walking on
+  the ocean floor.
 
 
 REQUIREMENTS
@@ -225,7 +233,8 @@ COMPATIBILITY & LOAD ORDER
   leveled lists. If another mod overwrites the same vendor lists, the
   rebreather remains craftable at any Industrial Workbench.
 - Underwater optics and marine life are compatible with TAA, DLSS, FSR2,
-  XeSS, dynamic resolution, and frame generation.
+  FSR3, XeSS, native rendering (including with bTemporalAA_idTech7=0 and
+  Motion Blur off), dynamic resolution, and frame generation.
 
 
 KNOWN QUIRKS & TROUBLESHOOTING
@@ -236,18 +245,15 @@ KNOWN QUIRKS & TROUBLESHOOTING
     poke above the waterline intentionally stay flooded.
 - Outpost crew after fast travel:
     When fast-traveling back to an underwater outpost, Starfield may spawn
-    assigned crew outside near the outpost beacon on the seabed. Some NPCs
-    will swim normally, while others can remain walking on the seabed with
-    brief floating interruptions — this is a vanilla Starfield AI quirk
-    when NPCs spawn deep underwater. Assigning crew to Crew Stations inside
-    dry habs (or placing your outpost beacon on a dry shoreline or surface
-    pad) helps keep crew indoors and dry.
+    assigned crew outside near the outpost beacon on the seabed. SeaField
+    nudges submerged NPCs into swimming, though vanilla Starfield AI may
+    still try to resume outdoor activities underwater. Assigning crew to
+    Crew Stations inside dry habs (or placing your outpost beacon on a dry
+    shoreline or surface pad) helps keep crew indoors and dry.
 - Missing underwater visuals or marine life:
-    Check your StarfieldCustom.ini for bTemporalAA_idTech7=0. Some graphics
-    presets disable Starfield's Temporal AA pass, which SeaField hooks for
-    underwater rendering. Set bTemporalAA_idTech7=1 (or remove the line)
-    and restart the game. Also verify SeaField.esm is enabled and that you
-    launched via sfse_loader.exe.
+    Verify that SeaField.esm is enabled in your load order, that you
+    launched Starfield through sfse_loader.exe, and that Address Library
+    for SFSE Plugins is installed. Check the log file below for details.
 - Customizing a specific location's water color:
     If a water retexture mod makes a lake or ocean look different from
     above than it does underwater, you can override any water type in
