@@ -68,6 +68,10 @@ void update(const float refPos[3], bool refOk);
 bool contains(const float worldPos[3], float margin = 0.0f);
 bool contains(const float worldPos[3], float xyMargin, float topZMargin, float botZMargin);
 
+// Query Starfield's true exterior water height at worldPos (bypassing SeaField's dry-volume hook).
+// If cell is null, falls back to the player's current cell. Returns false if no water surface exists there.
+bool queryWaterHeight(void* cell, const float worldPos[3], float& outWaterZ);
+
 // Thread-safe snapshot of the closest visible dry volumes around camPos (frustum-culled against camFwd, sorted
 // with camera-containing volumes first for 1-iteration shader early-out). Returns count written (0..min(max, kMaxGpu)).
 int snapshotForGpu(const float camPos[3], const float camFwd[3], GpuVolume* out, int max, float maxDistance = 65.0f);

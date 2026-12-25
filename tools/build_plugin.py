@@ -10,6 +10,9 @@
     0x80B  PD_BreatherEnvModKW (KYWD)   marker keyword stamped by PD_Breather_ENV (prevents fallback stacking)
     0x80C  PD_Breather_ENV (OMOD)       +40 ENV_Resist_Airborne (0 Thermal/Corrosive/Radiation) attached via OBTS
     0x80D  PD_CND_BreatherAtmo (CNDF)   wearing PD_Breather in a non-vacuum, non-corrosive atmosphere
+    0x80E  PD_Outpost_BuildLimit_MusterMat (GLOB)  native 1-per-outpost build limit for Crew Muster Mat
+    0x80F  PD_CrewMusterMat (ACTI)      buildable indoor floor mat that recalls swimming outpost crew
+    0x810  PD_co_CrewMusterMat (COBJ)   Outpost Builder Miscellaneous recipe (2 Fiber, 1 Polymer, limit 1)
     Overrides                           adds PD_Breather to 9 major vendor lists; extends ENV_CND_CanBreathe_Completely
                                         (001BBAB4) and ENV_CND_BaseO2_Reduce (0023C7B6) for pressurized non-O2 breathing
 
@@ -22,7 +25,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'research'))
+sys.path.insert(0, str(ROOT / 'tools'))
 sys.path.insert(0, str(ROOT.parent / 'PyField' / 'src'))
 
 from pyfield import Plugin                         # noqa: E402
@@ -92,6 +95,24 @@ KW_RECIPE_MFG = 0x002E2F2D              # RecipeManufactured
 IRES_POLYMER = 0x00077826               # ResOrgExoticPolymer
 IRES_ZERO_WIRE = 0x0024576E             # ResMfg_Tier01_ZeroWire
 IRES_ARGON = 0x000057EA                 # ResInorgCommonArgon_G
+IRES_FIBER = 0x00077821                 # ResOrgCommonFiber
+
+# Crew Muster Mat donor records & keywords
+SRC_MUSTER_ACTI = 0x0002F8F5            # OutpostShipbuilderActivator (clean outpost ACTI layout)
+SRC_MUSTER_MAT_STAT = 0x0025B053        # FloorMatMedium01 (1.31x1.31m flat sci-fi outpost floor mat)
+SRC_RUG_COBJ = 0x0008066C               # co_Outpost_Decor_Rugs_Decor2_01 (PUSH/PDSH placement audio)
+KW_WORKSHOP_CENTER_BOUNDS = 0x0031987B  # WorkshopItemCenterPlacementOnBounds
+KW_OUTPOST_CAT_MISC_INT = 0x000E6A3E    # OutpostCategoryMiscInterior
+KW_OUTPOST_CAT_MISC = 0x0006D72D        # OutpostCategoryMiscellaneous
+QUST_SQ_CREW = 0x002A567D               # SQ_Crew
+
+MUSTER_MAT_NAME = 'Crew Muster Mat'
+MUSTER_MAT_PROMPT = 'Muster Crew'
+MUSTER_MAT_MESH = r'SetDressing\FloorMats\FloorMatMedium01.nif'
+MUSTER_MAT_DESC = (
+    'Marks an indoor muster zone for underwater outpost crew. Automatically recalls swimming crew indoors '
+    'on arrival, or activate to muster swimming crew on demand. Limit 1 per outpost.'
+)
 
 BREATHER_NAME = 'Aquatic Rebreather'
 BREATHER_DESC = (
@@ -322,6 +343,88 @@ def add_helmet_air_and_breather(tx, master):
     return kw, arma, armo, cobj, env_kw, env_omod, cndf_breather
 
 
+def build_vmad_single_script(script_name: str, obj_props: list[tuple[str, int]]) -> bytes:
+    """Build a Starfield VMAD v6/objFormat=2 subrecord with one script and FormID object properties."""
+    sname = script_name.encode('utf-8')
+    parts = [
+        struct.pack('<HHH', 6, 2, 1),                 # version=6, objFormat=2, scriptCount=1
+        struct.pack('<H', len(sname)), sname,         # script name (uint16 len, no NUL)
+        struct.pack('<BH', 0, len(obj_props)),        # status=0, propertyCount
+    ]
+    for pname, form_id in obj_props:
+        pb = pname.encode('utf-8')
+        parts.extend([
+            struct.pack('<H', len(pb)), pb,           # property name
+            struct.pack('<BBHHI', 1, 1, 0, 0xFFFF, form_id),  # type=1 (Object), status=1, pad=0, alias=FFFF, formID
+        ])
+    return b''.join(parts)
+
+
+def add_crew_muster_mat(tx, master):
+    # 0x80E: PD_Outpost_BuildLimit_MusterMat (GLOB = 1.0) — native 1-per-outpost build limit
+    limit_glob = tx.new_record('GLOB', 'PD_Outpost_BuildLimit_MusterMat')
+    assert (limit_glob.form_id & 0xFFF) == 0x80E, f'Limit GLOB shifted to {limit_glob.form_id:08X}!'
+    limit_glob.node.fields.append(Subrecord('FLTV', struct.pack('<f', 1.0)))
+
+    # 0x80F: PD_CrewMusterMat (ACTI) — flat sci-fi floor mat with PD_CrewMusterMatScript
+    acti = tx.new_record('ACTI', 'PD_CrewMusterMat')
+    assert (acti.form_id & 0xFFF) == 0x80F, f'Muster ACTI shifted to {acti.form_id:08X}!'
+    acti_src = vanilla(master, 'ACTI', SRC_MUSTER_ACTI)
+    mat_stat = vanilla(master, 'STAT', SRC_MUSTER_MAT_STAT)
+    mat_obnd = next(f.data for f in mat_stat.fields if f.signature == 'OBND')
+    vmad = build_vmad_single_script('PD_CrewMusterMatScript', [('SQ_Crew', QUST_SQ_CREW)])
+
+    for f in fields_except(acti_src, {'EDID', 'VMAD', 'OBND', 'FULL', 'MODL', 'KSIZ', 'KWDA', 'ATTX'}):
+        if f.signature == 'ODTY':
+            acti.node.fields.append(Subrecord('VMAD', vmad))
+            acti.node.fields.append(Subrecord('OBND', mat_obnd))
+            acti.node.fields.append(f)
+            acti.node.fields.append(Subrecord('FULL', zstr(MUSTER_MAT_NAME)))
+            acti.node.fields.append(Subrecord('MODL', zstr(MUSTER_MAT_MESH)))
+        elif f.signature == 'FLLD':
+            acti.node.fields.append(f)
+            acti.node.fields.append(Subrecord('KSIZ', struct.pack('<I', 1)))
+            acti.node.fields.append(Subrecord('KWDA', struct.pack('<I', KW_WORKSHOP_CENTER_BOUNDS)))
+        elif f.signature == 'PNAM':
+            acti.node.fields.append(f)
+            acti.node.fields.append(Subrecord('ATTX', zstr(MUSTER_MAT_PROMPT)))
+        else:
+            acti.node.fields.append(f)
+
+    # 0x810: PD_co_CrewMusterMat (COBJ) — Outpost Builder -> Miscellaneous, limit 1 per outpost
+    cobj = tx.new_record('COBJ', 'PD_co_CrewMusterMat')
+    assert (cobj.form_id & 0xFFF) == 0x810, f'Muster COBJ shifted to {cobj.form_id:08X}!'
+    rug_cobj = vanilla(master, 'COBJ', SRC_RUG_COBJ)
+    push_data = next(f.data for f in rug_cobj.fields if f.signature == 'PUSH')
+    pdsh_data = next(f.data for f in rug_cobj.fields if f.signature == 'PDSH')
+    fvpa = b''.join(
+        struct.pack('<III', comp_id, qty, 0)
+        for comp_id, qty in (
+            (IRES_FIBER, 2),
+            (IRES_POLYMER, 1),
+        )
+    )
+    cobj.node.fields = [
+        cobj.node.fields[0],                                         # EDID
+        Subrecord('DESC', zstr(MUSTER_MAT_DESC)),
+        Subrecord('BNAM', struct.pack('<I', KW_OUTPOST_CAT_MISC_INT)),
+        Subrecord('FVPA', fvpa),
+        Subrecord('CNAM', struct.pack('<I', acti.form_id)),
+        Subrecord('NNAM', struct.pack('<H', 1)),
+        Subrecord('SNAM', struct.pack('<f', 1.6)),
+        Subrecord('TNAM', b'\x00'),
+        Subrecord('PUSH', push_data),
+        Subrecord('PDSH', pdsh_data),
+        Subrecord('LRNM', b'\x03'),
+        Subrecord('DATA', struct.pack('<I', 0)),
+        Subrecord('JNAM', struct.pack('<I', limit_glob.form_id)),
+        Subrecord('FNAM', struct.pack('<I', KW_OUTPOST_CAT_MISC)),
+        Subrecord('RECF', b'\x00' * 8),
+    ]
+
+    return limit_glob, acti, cobj
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--out', type=Path, default=DEFAULT_OUT)
@@ -345,6 +448,7 @@ def main():
             for _ in range(RETIRED_IDS):   # keep 0x801-0x805 unused
                 tx.allocator.allocate()
             kw, arma, armo, cobj, env_kw, env_omod, cndf_breather = add_helmet_air_and_breather(tx, sf)
+            limit_glob, muster_acti, muster_cobj = add_crew_muster_mat(tx, sf)
             tx.commit(str(out), load_order=LoadOrder(lo.plugins + [plugin]))
 
     print(f'wrote {out} ({out.stat().st_size} bytes)')
@@ -355,6 +459,9 @@ def main():
     print(f'  PD_BreatherEnvModKW: {env_kw.form_id:08X}')
     print(f'  PD_Breather_ENV    : {env_omod.form_id:08X} (+{BREATHER_AIRBORNE_RESIST:g} ENV_Resist_Airborne)')
     print(f'  PD_CND_BreatherAtmo: {cndf_breather.form_id:08X} (non-vacuum, non-corrosive pressurized atmo)')
+    print(f'  PD_Outpost_BuildLimit_MusterMat: {limit_glob.form_id:08X} (limit = 1 per outpost)')
+    print(f'  PD_CrewMusterMat   : {muster_acti.form_id:08X} ("{MUSTER_MAT_NAME}", {MUSTER_MAT_MESH})')
+    print(f'  PD_co_CrewMusterMat: {muster_cobj.form_id:08X} (2 Fiber, 1 Polymer @ Outpost Miscellaneous)')
     print(f'  Overrides          : ENV_CND_CanBreathe_Completely (001BBAB4), ENV_CND_BaseO2_Reduce (0023C7B6), {len(VENDOR_LISTS)} vendor LVLIs')
 
 

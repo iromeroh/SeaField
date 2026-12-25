@@ -1343,11 +1343,13 @@ bool callIsMenuOpenSafe(RE::UI* ui, const RE::BSFixedString* name)
 const char* activeFullscreenMenuName()
 {
     static constexpr const char* kMenuNames[] = {
+        "DataMenu",
         "InventoryMenu",
         "GalaxyStarMapMenu",
         "StarMapMenu",
         "MapMenu",
         "SpaceshipEditorMenu",
+        "SpaceshipInfoMenu",
         "ShipCrewMenu",
         "ShipCrewAssignMenu",
         "ShipRefuelMenu",
@@ -1371,6 +1373,8 @@ const char* activeFullscreenMenuName()
         "TerminalMenu",
         "GenesisTerminalMenu",
         "ChargenMenu",
+        "LooksMenu",
+        "SecurityMenu",
         "PhotoGalleryMenu",
         "CreationsMenu",
         "LoadingMenu",
@@ -1513,9 +1517,9 @@ void frame()
     if (menuOpen) {
         if (!g_fx.menuOpenSince) g_fx.menuOpenSince = now;
         const bool isDefault = g_config.menuStyle == UnderwaterFx::MenuStyle::kDefault;
-        // In default mode wait briefly (~140 ms) while Starfield finishes hiding the live world behind the menu
+        // Wait briefly (~140 ms) while Starfield finishes hiding/capturing the live world behind the menu
         // transition, preventing a flash of raw above-water air/sunset lighting; then blend smoothly.
-        if (!isDefault || now - g_fx.menuOpenSince >= 140) {
+        if (now - g_fx.menuOpenSince >= 140) {
             const float rate = isDefault ? 12.0f : 4.5f;
             g_fx.menuBlend = (std::min)(1.0f, g_fx.menuBlend + rate * dt);
         }

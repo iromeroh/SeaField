@@ -33,6 +33,10 @@ Underwater Outposts & Dry Habs
   - Fully submerged sealed habs stay dry inside: walk, craft, and breathe
     normally indoors while looking out through glass domes and windows at
     the underwater scenery and marine life outside.
+  - Buildable Crew Muster Mat (Outpost Builder -> Miscellaneous, limit 1
+    per outpost): automatically recalls swimming outpost crew indoors when
+    you arrive at your base, or activate the mat to muster any swimming
+    crew indoors on demand while leaving crew already inside untouched.
   - Marine seabed life and bubbles stay clear of submerged hab hulls and
     domes.
   - Note: A hab must be completely underwater (roof/dome fully below the
@@ -71,8 +75,10 @@ Underwater Optics & Bubbles
     colors of deep-water creatures and casts a volumetric underwater beam
     with drifting particles.
   - Configurable underwater menu theme: fullscreen menus (Inventory, Ship,
-    Star Map, Skills, Powers, etc.) use standard Starfield appearance by
-    default, with optional dark-water and full-water themes in SeaField.ini.
+    Star Map, Skills, Powers, etc.) use a darker local-water backdrop by
+    default so items, ships, and planets stay crisp and readable underwater,
+    with vanilla (default) and full-water themes also available in
+    SeaField.ini.
 
 Endemic Marine Life
   - Procedurally generated, planet-endemic marine ecosystems scaled to each
@@ -95,11 +101,14 @@ WHAT'S NEW IN 1.1
   Steam Deck controllers).
 - Added plunge momentum when jumping or falling into water.
 - Added underwater outpost building (place beacons, habs, domes, and props
-  on the seabed) and dry interiors for fully submerged sealed habs with
-  clear underwater views through glass domes and windows.
+  on the seabed), dry interiors for fully submerged sealed habs with clear
+  underwater views through glass domes and windows, and a buildable Crew
+  Muster Mat (Outpost Builder -> Miscellaneous, limit 1 per outpost) that
+  recalls swimming outpost crew indoors on arrival or on demand.
 - Added subtle diver breath bubbles and ambient seabed bubble streams.
-- Added [Underwater] menu_style setting (default, dark, or full) so
-  Inventory, Ship, and Star Map menus stay clear and readable underwater.
+- Added [Underwater] menu_style setting (dark by default, or default /
+  full) so Inventory, Ship, and Star Map menus stay clear and readable
+  underwater.
 - Improved rendering compatibility: underwater visuals and marine life now
   work automatically even when Temporal AA (bTemporalAA_idTech7=0) and
   Motion Blur are disabled, across DLSS, FSR2, FSR3, XeSS, and native
@@ -202,7 +211,7 @@ Every option is documented in Data\SFSE\Plugins\SeaField.ini.example:
   [Dive]        Dive/rise keys and controller buttons, speeds, buoyancy,
                 pitch steering, plunge momentum
   [Underwater]  Depth tint, adaptation, oxygen bar, fullscreen menu style
-                (menu_style = default | dark | full), custom water color
+                (menu_style = dark | default | full), custom water color
                 overrides, live tuning hotkeys
   [Shader]      Visibility distance scale, surface brightness & refraction,
                 wave scale/speed/wind response, seabed & creature caustics,
@@ -246,10 +255,12 @@ KNOWN QUIRKS & TROUBLESHOOTING
 - Outpost crew after fast travel:
     When fast-traveling back to an underwater outpost, Starfield may spawn
     assigned crew outside near the outpost beacon on the seabed. SeaField
-    nudges submerged NPCs into swimming, though vanilla Starfield AI may
-    still try to resume outdoor activities underwater. Assigning crew to
-    Crew Stations inside dry habs (or placing your outpost beacon on a dry
-    shoreline or surface pad) helps keep crew indoors and dry.
+    nudges submerged NPCs into swimming, and placing a Crew Muster Mat
+    (Outpost Builder -> Miscellaneous, 2 Fiber + 1 Polymer, limit 1 per
+    outpost) inside a dry hab automatically brings swimming crew indoors
+    shortly after you arrive (or whenever you activate the mat). Assigning
+    crew to Crew Stations inside dry habs also helps keep them occupied
+    indoors.
 - Missing underwater visuals or marine life:
     Verify that SeaField.esm is enabled in your load order, that you
     launched Starfield through sfse_loader.exe, and that Address Library

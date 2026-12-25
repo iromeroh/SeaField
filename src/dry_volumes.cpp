@@ -917,6 +917,15 @@ bool DryVolumes::contains(const float worldPos[3], float xyMargin, float topZMar
     return inside;
 }
 
+bool DryVolumes::queryWaterHeight(void* cell, const float worldPos[3], float& outWaterZ)
+{
+    if (!worldPos) return false;
+    if (!cell) {
+        if (!readPlayerCell(cell) || !cell) return false;
+    }
+    return queryRawWaterHeight(cell, worldPos, outWaterZ);
+}
+
 int DryVolumes::snapshotForGpu(const float camPos[3], const float camFwd[3], GpuVolume* out, int max,
                                float maxDistance)
 {

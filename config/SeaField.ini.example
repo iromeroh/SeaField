@@ -53,10 +53,10 @@ fade_per_second = 20.0
 ; you start drowning (the game's own damage). It refills after surfacing, as after a sprint
 oxygen_bar = true
 ; how full-screen 3D menus (Inventory, Ship, Star Map, Skills, Powers, etc.) look while underwater:
+;   dark    = darker animated local-water backdrop that keeps items, ships and planets sharp and readable (default)
 ;   default = vanilla Starfield menus (no underwater tint or watery background)
-;   dark    = darker animated local-water backdrop that keeps items, ships and planets sharp and readable
 ;   full    = full underwater effect in menus (vibrant local-water background)
-menu_style = default
+menu_style = dark
 
 ; --- whole-screen tint (depth) ---
 ; 0..1: how much of the darkening with depth you see. 1 = your eyes fully adapt (only the colour shifts),

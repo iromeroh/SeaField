@@ -1,8 +1,8 @@
-"""Build build/SeaField - Main.ba2 (GNRL, uncompressed) from the Aquatic Rebreather NIF & .mesh files.
+"""Build build/SeaField - Main.ba2 (GNRL, uncompressed) from Aquatic Rebreather NIF/.mesh files and Papyrus .pex scripts.
 
-Uses Bethesda's Archive2.exe (-format=General -compression=None) so .mesh and .nif files load reliably in Starfield
-(Starfield requires uncompressed GNRL entries for .mesh geometry buffers), then verifies every entry byte-for-byte
-via both Archive2 -extract and PyField's independent BA2 reader.
+Uses Bethesda's Archive2.exe (-format=General -compression=None) so .mesh, .nif, and .pex files load reliably in
+Starfield (Starfield requires uncompressed GNRL entries for .mesh geometry buffers), then verifies every entry
+byte-for-byte via both Archive2 -extract and PyField's independent BA2 reader.
 
 Run: python player_diving/tools/build_ba2.py
 """
@@ -21,6 +21,7 @@ from pyfield.assets.ba2 import Archive  # noqa: E402
 GAME = Path(json.loads((ROOT / 'config' / 'paths.json').read_text(encoding='utf-8'))['game_root'])
 ARCHIVE2 = GAME / 'Tools' / 'Archive2' / 'Archive2.exe'
 BREATHER_DATA = ROOT / 'build' / 'breather' / 'Data'
+SCRIPTS_DATA = ROOT / 'build' / 'scripts'
 OUT_BA2 = ROOT / 'build' / 'SeaField - Main.ba2'
 
 EXPECTED_REL = sorted(
@@ -28,6 +29,10 @@ EXPECTED_REL = sorted(
     + [f'geometries/playerdiving/breather_{v}_{p}.mesh'
        for v in ('m', 'f', 'go')
        for p in ('frame', 'tanks', 'seal', 'visor', 'glow')]
+    + [
+        'scripts/pd_seafieldnative.pex',
+        'scripts/pd_crewmustermatscript.pex',
+    ]
 )
 
 
@@ -43,8 +48,11 @@ def main():
         for p in BREATHER_DATA.rglob('*')
         if p.is_file()
     }
+    if SCRIPTS_DATA.is_dir():
+        for p in SCRIPTS_DATA.glob('*.pex'):
+            sources[f'scripts/{p.name.lower()}'] = p.read_bytes()
     if sorted(sources) != EXPECTED_REL:
-        sys.exit(f'Unexpected breather asset set: got {sorted(sources)}, expected {EXPECTED_REL}')
+        sys.exit(f'Unexpected BA2 asset set: got {sorted(sources)}, expected {EXPECTED_REL}')
 
     with tempfile.TemporaryDirectory(prefix='pd_ba2_') as tmp:
         tmp_dir = Path(tmp)

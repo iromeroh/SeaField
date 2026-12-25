@@ -5,6 +5,7 @@
 #include "drifters.h"
 #include "dry_volumes.h"
 #include "fauna.h"
+#include "papyrus_bridge.h"
 #include "render_fx.h"
 #include "render_probe.h"
 #include "swim_hook.h"
@@ -422,14 +423,17 @@ extern "C" __declspec(dllexport) bool SFSEPlugin_Load(const SFSEInterface* sfse)
         Benthos::configure(g_benthosConfig);
         Bubbles::configure(g_bubbleConfig);
         RenderFx::install(g_logger, g_shaderConfig);
+        PapyrusBridge::init(g_logger);
         if (g_renderProbe) {
             RenderProbe::install(g_logger);
         }
-        // Reset per-session state on loads (PD_HelmetAir is re-checked on the next swim).
+        // Reset per-session state on loads (PD_HelmetAir is re-checked on the next swim) and register Papyrus natives.
         if (auto* messaging = static_cast<SFSEMessagingInterface*>(sfse->QueryInterface(kInterface_Messaging))) {
             messaging->RegisterListener(sfse->GetPluginHandle(), "SFSE", [](SFSEMessagingInterface::Message* msg) {
-                if (msg && (msg->type == SFSEMessagingInterface::kMessage_PreLoadGame ||
-                            msg->type == SFSEMessagingInterface::kMessage_PostLoadGame)) {
+                if (!msg) return;
+                PapyrusBridge::tryRegister("sfse_msg");
+                if (msg->type == SFSEMessagingInterface::kMessage_PreLoadGame ||
+                    msg->type == SFSEMessagingInterface::kMessage_PostLoadGame) {
                     UnderwaterFx::onGameLoad();
                 }
             });

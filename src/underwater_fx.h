@@ -53,7 +53,7 @@ struct Config
     float brightnessFloor{ 0.04f }; // never darker than this (keeps abyssal dives playable)
     float fadePerSecond{ 20.0f };    // how fast the effect fades in/out when the camera crosses the surface
     bool oxygenBar{ true };          // the HUD oxygen bar shows the breath left underwater (no helmet)
-    MenuStyle menuStyle{ MenuStyle::kDefault };   // how fullscreen 3D menus look while underwater
+    MenuStyle menuStyle{ MenuStyle::kDark };      // how fullscreen 3D menus look while underwater
     std::uint32_t fallbackImod{ 0x00194259 };   // Pitch_Black_Imod, used only without SeaField.esm
     WaterProfile fallback{};        // unknown water forms (Jerlov type II ocean)
     std::vector<WaterProfile> profiles;   // INI overrides

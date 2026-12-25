@@ -37,6 +37,7 @@ set(PLUGIN_SOURCES
     src/fauna.cpp
     src/planet_life.cpp
     src/logger.cpp
+    src/papyrus_bridge.cpp
     src/plugin.cpp
     src/swim_hook.cpp
     src/render_fx.cpp
