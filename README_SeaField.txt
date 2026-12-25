@@ -1,28 +1,44 @@
 ========================================================================
- SeaField - Version 1.0
- Underwater Diving, Optics, Marine Life & Aquatic Rebreather for Starfield
+ SeaField - Version 1.1
+ Underwater Diving, Optics, Marine Life, Outposts & Rebreather for Starfield
 ========================================================================
 
 DESCRIPTION
 -----------
-SeaField adds full underwater exploration to Starfield. Dive freely beneath
-the surface in first or third person, explore oceans and lakes lit by
-physically inspired water absorption, wind-driven surface waves, sunlight
-shafts, and volumetric diver-lamp beams, encounter endemic procedural marine
-life unique to each living world, and gear up with a wearable Aquatic
-Rebreather.
+SeaField adds full underwater exploration and seabed outpost building to
+Starfield. Dive freely beneath the surface in first or third person with
+keyboard/mouse or controller, explore oceans and lakes lit by realistic
+water absorption, wind-driven waves, sunlight shafts, seabed caustics,
+drifting bubbles, and diver-lamp beams, encounter endemic marine life
+unique to each living world, equip a wearable Aquatic Rebreather, and
+build dry underwater outpost bases with glass domes overlooking the sea.
 
 
 FEATURES
 --------
 Diving & Swimming
-  - Dive and rise freely underwater using dedicated keys or by looking up/down
-    while swimming forward.
+  - Dive and rise freely underwater using keyboard keys, controller buttons,
+    or by looking up/down while swimming forward.
+  - Plunge momentum: jumping or falling into water carries you beneath the
+    surface in proportion to your entry speed.
   - Smooth underwater buoyancy, acceleration, and surface transitions.
   - Full third-person camera support underwater (removes the vanilla surface
     clamp while diving).
   - Breath tracking via the HUD oxygen bar when diving without a helmet or
     rebreather, using the game's native drowning mechanics.
+
+Underwater Outposts & Dry Habs
+  - Build outposts directly on the ocean floor: place Outpost Beacons,
+    habs, glass domes, airlocks, and props underwater.
+  - Fully submerged sealed habs stay dry inside: walk, craft, and breathe
+    normally indoors while looking out through glass domes and windows at
+    the underwater scenery and marine life outside.
+  - Marine seabed life and bubbles stay clear of submerged hab hulls and
+    domes.
+  - Note: A hab must be completely underwater (roof/dome fully below the
+    waterline) to stay dry inside. Half-submerged habs that straddle the
+    water surface remain flooded so movement and visuals match the water
+    level.
 
 Aquatic Rebreather
   - Custom futuristic closed-circuit rebreather mask (apparel Face/Mask slot,
@@ -36,27 +52,32 @@ Aquatic Rebreather
   - Craftable at any Industrial Workbench and stocked at major stores across
     the Settled Systems.
 
-Underwater Optics & Lighting
-  - Real-time D3D12 underwater shader integrated directly into the scene with
+Underwater Optics & Bubbles
+  - Real-time underwater visuals integrated directly into the scene with
     full support for TAA, DLSS, FSR2, XeSS, dynamic resolution, and frame
     generation.
-  - Per-water-type spectral absorption and visibility (clear oceans, dark
-    oceans, lakes, algae blooms, silt, mud, sulfuric water).
+  - Per-water-type color and visibility (clear oceans, dark oceans, lakes,
+    algae blooms, silt, mud, sulfuric water) — all customizable in the INI.
   - Underside of the water surface with Snell's window, animated waves driven
     by each planet's live weather wind, sun glint, and wave refraction of
     structures above the surface.
-  - Underwater sunlight shafts and animated seabed/creature caustics modulated
+  - Underwater sunlight shafts and animated seabed/creature caustics shaped
     by surface waves, day/night cycles, planet local time, depth blur, and
-    screen-space shadow occlusion from piers, hulls, cliffs, and islands.
+    shadows cast by piers, hulls, cliffs, and islands.
+  - Subtle underwater bubble trails rising periodically from the diver, plus
+    sparse natural bubble streams rising from the seabed.
   - Diver's lamp support (helmet light / flashlight): reveals the vivid true
     colors of deep-water creatures and casts a volumetric underwater beam
-    scatter plume with drifting particles.
+    with drifting particles.
+  - Configurable underwater menu theme: fullscreen menus (Inventory, Ship,
+    Star Map, Skills, Powers, etc.) use standard Starfield appearance by
+    default, with optional dark-water and full-water themes in SeaField.ini.
 
 Endemic Marine Life
   - Procedurally generated, planet-endemic marine ecosystems scaled to each
     planet's fauna abundance (lifeless worlds remain barren).
-  - Five evolutionary swimmer clades: reef teleosts, armored placoderms,
-    Anomalocaris, Pikaia ribbon-fins, and Marella spined arthropods.
+  - Five swimmer groups: reef fish, armored fish, Anomalocaris, Pikaia
+    ribbon-fins, and Marella spined arthropods.
   - Translucent, bioluminescent jellies in deeper water (classic bells,
     phantoms, sacs, crowns, box jellies, cauliflowers, siphonophores, and
     rainbow comb jellies) that drift calmly and slowly evade an approaching
@@ -64,6 +85,20 @@ Endemic Marine Life
   - Seven seabed life forms: retreating polyps and sea pens, starfish,
     deep-sea cucumbers, Hallucigenia, iridescent Wiwaxia, and five-eyed
     Opabinia, complete with seabed sunlight shadows and bioluminescence.
+
+
+WHAT'S NEW IN 1.1
+-----------------
+- Added full controller support for diving and rising (B/Circle to dive,
+  Y/Triangle to rise, customizable for Xbox, PlayStation, Switch, and
+  Steam Deck controllers).
+- Added plunge momentum when jumping or falling into water.
+- Added underwater outpost building (place beacons, habs, domes, and props
+  on the seabed) and dry interiors for fully submerged sealed habs with
+  clear underwater views through glass domes and windows.
+- Added subtle diver breath bubbles and ambient seabed bubble streams.
+- Added [Underwater] menu_style setting (default, dark, or full) so
+  Inventory, Ship, and Star Map menus stay clear and readable underwater.
 
 
 REQUIREMENTS
@@ -90,10 +125,11 @@ Manual Installation (PC):
       %LOCALAPPDATA%\Starfield\Plugins.txt
   - Launch Starfield through SFSE.
 
-Updating:
+Updating from 1.0:
   - Overwrite all files except Data\SFSE\Plugins\SeaField.ini if you have
     customized your settings. Compare your INI with SeaField.ini.example
-    to see any newly added options.
+    to see the new options (controller buttons, plunge, menu_style,
+    [Bubbles], [DryHabs], and [Outpost]).
 
 Uninstalling:
   - Disable/remove the mod in your mod manager, or delete:
@@ -107,6 +143,7 @@ Uninstalling:
 
 CONTROLS
 --------
+Keyboard & Mouse:
   C                  Hold to dive down
   Space              Hold to rise up
   Look + Move Fwd    Pitch steering: looking down/up while swimming forward
@@ -114,11 +151,17 @@ CONTROLS
   F                  Toggle flashlight / headlamp (illuminates deep-water
                      creatures and projects the volumetric underwater beam)
 
+Controller (Xbox / PlayStation / Switch / Steam Deck):
+  B / Circle         Hold to dive down
+  Y / Triangle       Hold to rise up
+  Look + Move Fwd    Pitch steering works with thumbsticks as well
+  (Both buttons can be remapped in SeaField.ini under [Dive].)
+
 Live Underwater Tuning Keys (optional, active only while submerged):
-  Numpad - / +       Halve / double underwater in-scatter brightness
+  Numpad - / +       Halve / double underwater water brightness
   Numpad / / *       Halve / double underwater surface sky brightness
   Numpad .           Cycle seabed caustics (on -> no shadows -> off)
-  (Values are logged so you can copy preferred numbers into SeaField.ini.)
+  (Values are written to the log so you can copy them into SeaField.ini.)
 
 
 AQUATIC REBREATHER - WHERE TO GET IT
@@ -148,19 +191,23 @@ All settings live in:
 
 Every option is documented in Data\SFSE\Plugins\SeaField.ini.example:
   [General]     Log verbosity (loglevel)
-  [Dive]        Dive/rise keys, speeds, buoyancy, pitch steering
-  [Underwater]  Depth tint, adaptation, oxygen bar, custom water profiles,
-                live tuning hotkeys
+  [Dive]        Dive/rise keys and controller buttons, speeds, buoyancy,
+                pitch steering, plunge momentum
+  [Underwater]  Depth tint, adaptation, oxygen bar, fullscreen menu style
+                (menu_style = default | dark | full), custom water color
+                overrides, live tuning hotkeys
   [Shader]      Visibility distance scale, surface brightness & refraction,
-                wave scale/speed/wind response, seabed & creature caustics
-                (caustics, caustics_scale, caustics_blur, caustics_shadows),
-                light shafts & shaft shadows, diver lamp intensity (lamp) and
-                volumetric beam (lamp_beam)
+                wave scale/speed/wind response, seabed & creature caustics,
+                light shafts & shadows, diver lamp & volumetric beam
   [Fauna]       Swimmer shoal count, density, size, speed, shimmer, planet
                 fauna filtering
-  [Jellies]     Jelly count, size, speed, bioluminescence, minimum water depth
+  [Jellies]     Jelly count, size, speed, bioluminescence, minimum depth
   [Seabed]      Seabed creature count, size, hide distance, glow, shadows,
                 skipped planet list (defaults to Volii Alpha)
+  [Bubbles]     Diver breath bubbles and ambient seabed bubbles (toggle,
+                density, size, brightness)
+  [DryHabs]     Dry interiors for fully submerged sealed outpost habs
+  [Outpost]     Underwater outpost beacon and module placement
 
 
 COMPATIBILITY & LOAD ORDER
@@ -171,26 +218,43 @@ COMPATIBILITY & LOAD ORDER
   Rebreather, SeaField.esm edits two vanilla condition forms:
     ENV_CND_CanBreathe_Completely (001BBAB4)
     ENV_CND_BaseO2_Reduce         (0023C7B6)
-  If you use another survival or environmental overhaul that edits those same
-  records, load SeaField.esm after it (or create a simple compatibility
-  patch) to keep pressurized-atmosphere rebreather support active.
-- Store availability adds the Aquatic Rebreather to 9 vanilla vendor container
+  If you use another survival or environmental overhaul that edits those
+  same records, load SeaField.esm after it (or create a simple patch) to
+  keep pressurized-atmosphere rebreather support active.
+- Store availability adds the Aquatic Rebreather to 9 vanilla vendor
   leveled lists. If another mod overwrites the same vendor lists, the
   rebreather remains craftable at any Industrial Workbench.
-- Underwater optics and marine life are rendered via a lightweight D3D12 hook
-  before TemporalAA and are compatible with DLSS, FSR2, XeSS, dynamic
-  resolution, and frame generation.
+- Underwater optics and marine life are compatible with TAA, DLSS, FSR2,
+  XeSS, dynamic resolution, and frame generation.
 
 
-TROUBLESHOOTING
----------------
+KNOWN QUIRKS & TROUBLESHOOTING
+------------------------------
+- Underwater outpost roof depth:
+    Make sure submerged habs and domes sit completely below the water
+    surface to stay dry inside. Habs whose roofs or upper walls touch or
+    poke above the waterline intentionally stay flooded.
+- Outpost crew after fast travel:
+    When fast-traveling back to an underwater outpost, Starfield may spawn
+    assigned crew outside near the outpost beacon on the seabed. Some NPCs
+    will swim normally, while others can remain walking on the seabed with
+    brief floating interruptions — this is a vanilla Starfield AI quirk
+    when NPCs spawn deep underwater. Assigning crew to Crew Stations inside
+    dry habs (or placing your outpost beacon on a dry shoreline or surface
+    pad) helps keep crew indoors and dry.
+- Missing underwater visuals or marine life:
+    Check your StarfieldCustom.ini for bTemporalAA_idTech7=0. Some graphics
+    presets disable Starfield's Temporal AA pass, which SeaField hooks for
+    underwater rendering. Set bTemporalAA_idTech7=1 (or remove the line)
+    and restart the game. Also verify SeaField.esm is enabled and that you
+    launched via sfse_loader.exe.
+- Customizing a specific location's water color:
+    If a water retexture mod makes a lake or ocean look different from
+    above than it does underwater, you can override any water type in
+    SeaField.ini under [Underwater] using a "water = ..." line (examples
+    and form IDs are listed in SeaField.ini.example).
 - Log file:
     Documents\My Games\Starfield\SFSE\Logs\SeaField.log
-- If underwater visuals or the Aquatic Rebreather do not appear, confirm that
-  SeaField.esm is enabled in your load order and that you launched via
-  sfse_loader.exe.
-- If you want detailed per-second swim/underwater status entries for tuning,
-  set diagnostics = true under [Dive] and/or [Underwater] in SeaField.ini.
 
 
 LICENSE & CREDITS

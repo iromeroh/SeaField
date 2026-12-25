@@ -1,4 +1,5 @@
 #include "swim_hook.h"
+#include "dry_volumes.h"
 #include "underwater_fx.h"
 
 #include "RE/A/AIProcess.h"
@@ -280,6 +281,53 @@ bool writeVerticalVelocity(void* ctrl, float vz)
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
+    }
+}
+
+bool nudgeNpcIntoSwim(void* ctrl, Sample& s)
+{
+    __try {
+        // Clear leave-swimming bit (10) if set and request bhkCharacterStateSwimming (GetType() == 5).
+        auto& flags = *reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(ctrl) + kFlags);
+        flags &= ~(1u << 10);
+        *reinterpret_cast<std::int32_t*>(static_cast<std::uint8_t*>(ctrl) + kStateId) = 5;
+        auto& vz = *reinterpret_cast<float*>(static_cast<std::uint8_t*>(ctrl) + kVelocity + 8);
+        if (std::isfinite(vz) && vz < 1.2f) {
+            vz = 1.5f;
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Fast-traveling to an underwater outpost can drop NPCs directly onto the seabed in OnGround/Floating state where
+// seabed navmesh fights Havok buoyancy. When Starfield's own water update has already flagged a non-player actor as
+// below the float line (flags bit 23) and deep underwater outside any dry hab, nudge them cleanly into Swimming (5).
+void rescueSubmergedNpc(void* ctrl, const char* fromState)
+{
+    Sample s{};
+    if (!readSample(ctrl, s)) return;
+    if ((s.flags & (1u << 23)) == 0) return;          // not flagged below float line by Actor::UpdateWater
+    if (!(s.waterZ > -9000.0f)) return;               // no valid water surface
+    const float depth = s.waterZ - s.pos[2];
+    if (depth < 1.85f) return;                        // shallow wading: leave untouched
+    if (DryVolumes::contains(s.pos, 0.35f, -0.25f, 0.25f)) return;   // inside a dry submerged hab
+
+    if (nudgeNpcIntoSwim(ctrl, s)) {
+        static std::atomic<ULONGLONG> lastLog{ 0 };
+        const ULONGLONG now = GetTickCount64();
+        ULONGLONG prev = lastLog.load(std::memory_order_relaxed);
+        if ((prev == 0 || (g_config.diagnostics && now - prev > 5000)) &&
+            lastLog.compare_exchange_strong(prev, now)) {
+            if (g_logger) {
+                char line[220];
+                std::snprintf(line, sizeof(line),
+                              "[swim] nudged submerged NPC %p from %s into Swimming (depth=%.2f m, state=%d, flags=0x%X)",
+                              ctrl, fromState, depth, s.stateId, s.flags);
+                g_logger->info(line);
+            }
+        }
     }
 }
 
@@ -567,7 +615,8 @@ std::uintptr_t hookSwim(void* state, void* ctrl, void* a3, void* a4)
 
 std::uintptr_t hookFloat(void* state, void* ctrl, void* a3, void* a4)
 {
-    if (ctrl && ctrl == playerController()) {
+    void* player = playerController();
+    if (ctrl && ctrl == player) {
         ++g_dive.floatSteps;
         float vz = 0.0f;
         if (readVerticalVelocity(ctrl, vz) && vz < 0.0f) {
@@ -579,8 +628,13 @@ std::uintptr_t hookFloat(void* state, void* ctrl, void* a3, void* a4)
             g_airTick.store(GetTickCount64(), std::memory_order_relaxed);
         }
         g_leftSwim.store(true, std::memory_order_relaxed);
+        return g_origFloat(state, ctrl, a3, a4);
     }
-    return g_origFloat(state, ctrl, a3, a4);
+    const std::uintptr_t res = g_origFloat(state, ctrl, a3, a4);
+    if (ctrl && player) {
+        rescueSubmergedNpc(ctrl, "Floating");
+    }
+    return res;
 }
 
 std::uintptr_t hookInAir(void* state, void* ctrl, void* a3, void* a4)
@@ -611,12 +665,18 @@ std::uintptr_t hookJump(void* state, void* ctrl, void* a3, void* a4)
 
 std::uintptr_t hookOnGround(void* state, void* ctrl, void* a3, void* a4)
 {
-    if (ctrl && ctrl == playerController()) {
+    void* player = playerController();
+    if (ctrl && ctrl == player) {
         g_airDownSpeed.store(0.0f, std::memory_order_relaxed);
         g_airTick.store(0, std::memory_order_relaxed);
         g_leftSwim.store(true, std::memory_order_relaxed);
+        return g_origOnGround(state, ctrl, a3, a4);
     }
-    return g_origOnGround(state, ctrl, a3, a4);
+    const std::uintptr_t res = g_origOnGround(state, ctrl, a3, a4);
+    if (ctrl && player) {
+        rescueSubmergedNpc(ctrl, "OnGround");
+    }
+    return res;
 }
 }
 
